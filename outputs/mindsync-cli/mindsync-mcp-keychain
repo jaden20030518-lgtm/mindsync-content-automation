@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+: "${MINDSYNC_USERNAME:?MINDSYNC_USERNAME is required}"
+MINDSYNC_PASSWORD="$(
+  /usr/bin/security find-generic-password \
+    -a "$MINDSYNC_USERNAME" \
+    -s "com.mindsync.mcp" \
+    -w
+)"
+export MINDSYNC_PASSWORD
+
+exec "$(dirname "$0")/.venv/bin/mindsync-mcp"

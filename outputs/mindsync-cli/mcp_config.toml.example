@@ -1,0 +1,7 @@
+# Add this block to the Codex config used for the project or your user profile.
+# Keep the paths absolute and do not point at a normal Chrome profile.
+
+[mcp_servers.mindsync]
+command = "/usr/bin/env"
+args = ["-C", "/absolute/path/to/mindsync-cli", "/absolute/path/to/mindsync-cli/.venv/bin/mindsync-mcp"]
+tool_timeout_sec = 90

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mindsync": {
+      "type": "stdio",
+      "command": "./outputs/mindsync-cli/mindsync-mcp-keychain",
+      "args": [],
+      "env": {
+        "MINDSYNC_USERNAME": "your-mindsync-username"
+      }
+    }
+  }
+}

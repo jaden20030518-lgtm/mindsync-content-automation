@@ -1,0 +1,8 @@
+.mindsync-profile/
+*.part
+__pycache__/
+*.pyc
+.env
+build/
+dist/
+*.egg-info/

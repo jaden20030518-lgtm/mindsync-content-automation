@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="内容生产自动化系统项目展示">
+  <title>内容生产自动化系统 | 项目展示</title>
+  <style>
+    :root {
+      --ink: #15201f;
+      --muted: #58635f;
+      --paper: #f7f7f2;
+      --line: #d8ddd6;
+      --teal: #0c756d;
+      --teal-pale: #d9f0e9;
+      --coral: #de6b4f;
+      --amber: #f3bd54;
+      --blue: #2376a4;
+      --white: #ffffff;
+      --shadow: 0 16px 40px rgba(21, 32, 31, .08);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; line-height: 1.55; }
+    .shell { width: min(1160px, calc(100% - 40px)); margin: 0 auto; }
+    .top { padding: 18px 0; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0; }
+    .mark { width: 28px; height: 28px; display: grid; grid-template-columns: repeat(2, 1fr); gap: 3px; }
+    .mark i { border-radius: 3px; background: var(--teal); } .mark i:nth-child(2) { background: var(--coral); } .mark i:nth-child(3) { background: var(--amber); } .mark i:nth-child(4) { background: var(--blue); }
+    .nav { display: flex; gap: 18px; font-size: 14px; } .nav a { color: var(--muted); text-decoration: none; }
+    .hero { padding: 76px 0 56px; display: grid; grid-template-columns: 1.02fr .98fr; gap: 48px; align-items: center; }
+    .eyebrow { color: var(--teal); font-weight: 700; font-size: 14px; margin-bottom: 12px; }
+    h1 { margin: 0; max-width: 680px; font-size: clamp(38px, 5vw, 64px); line-height: 1.08; letter-spacing: 0; }
+    .lead { max-width: 620px; color: var(--muted); font-size: 18px; margin: 22px 0 28px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill { padding: 6px 10px; border: 1px solid var(--line); border-radius: 3px; background: rgba(255,255,255,.6); color: var(--muted); font-size: 13px; }
+    .visual { background: var(--white); border: 1px solid var(--line); border-radius: 8px; padding: 18px; box-shadow: var(--shadow); }
+    .visual-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+    .live { display: inline-flex; gap: 6px; align-items: center; color: var(--teal); font-weight: 650; } .live b { width: 8px; height: 8px; border-radius: 50%; background: var(--teal); }
+    .flow-svg { width: 100%; height: auto; display: block; }
+    section { padding: 64px 0; border-top: 1px solid var(--line); }
+    h2 { font-size: 30px; margin: 0 0 10px; line-height: 1.25; } .section-intro { margin: 0 0 30px; color: var(--muted); max-width: 720px; }
+    .metric-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+    .metric { padding: 22px; min-height: 148px; background: var(--white); border: 1px solid var(--line); border-radius: 8px; }
+    .metric strong { display: block; font-size: 31px; color: var(--teal); line-height: 1.1; margin-bottom: 8px; } .metric p { margin: 0; color: var(--muted); font-size: 14px; }
+    .step-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+    .step { min-height: 196px; padding: 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--white); transition: transform .18s ease, border-color .18s ease, box-shadow .18s ease; }
+    .step:hover, .step.active { transform: translateY(-3px); border-color: var(--teal); box-shadow: 0 10px 24px rgba(12,117,109,.12); }
+    .step-number { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--teal-pale); color: var(--teal); font-weight: 750; font-size: 13px; }
+    .step h3 { margin: 16px 0 8px; font-size: 16px; } .step p { margin: 0; color: var(--muted); font-size: 13px; }
+    .detail { margin-top: 16px; min-height: 58px; padding: 15px 18px; border-left: 4px solid var(--coral); background: #fff8f5; color: #63372c; border-radius: 0 6px 6px 0; }
+    .role-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .role { padding: 24px; border-radius: 8px; } .role h3 { margin: 0 0 12px; font-size: 20px; } .role ul { padding: 0; margin: 0; list-style: none; } .role li { padding: 9px 0; border-top: 1px solid rgba(21,32,31,.13); } .role li:first-child { border-top: 0; }
+    .role-a { background: var(--teal-pale); } .role-b { background: #fff1df; }
+    .demo { display: grid; grid-template-columns: 1fr .84fr; gap: 24px; }
+    .demo-card { background: var(--white); border: 1px solid var(--line); border-radius: 8px; padding: 24px; }
+    .timeline { padding: 0; list-style: none; margin: 0; } .timeline li { display: grid; grid-template-columns: 52px 1fr; gap: 14px; padding: 0 0 18px; } .timeline time { font-weight: 750; color: var(--teal); } .timeline p { margin: 0; color: var(--muted); }
+    .note { padding: 18px; background: #edf5f8; border-left: 4px solid var(--blue); border-radius: 0 6px 6px 0; color: #244c62; }
+    .footer { padding: 28px 0 42px; color: var(--muted); font-size: 13px; }
+    @media (max-width: 800px) { .nav { display: none; } .hero, .demo, .role-grid { grid-template-columns: 1fr; } .metric-grid { grid-template-columns: 1fr; } .step-grid { grid-template-columns: 1fr 1fr; } .hero { padding-top: 48px; gap: 30px; } }
+    @media (max-width: 480px) { .shell { width: min(100% - 28px, 1160px); } .step-grid { grid-template-columns: 1fr; } h1 { font-size: 40px; } }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="top">
+      <div class="brand"><span class="mark"><i></i><i></i><i></i><i></i></span>内容生产自动化系统</div>
+      <nav class="nav"><a href="#value">价值</a><a href="#flow">流程</a><a href="#role">职责</a><a href="#demo">演示</a></nav>
+    </header>
+
+    <section class="hero" style="border-top:0">
+      <div>
+        <div class="eyebrow">PROJECT CASE STUDY</div>
+        <h1>把内容生产从“手工接力”变成可审核、可追踪的工作流</h1>
+        <p class="lead">面向短视频内容生产场景，将飞书脚本、参考素材、AI 视频生成与本地剪辑交付串联为一套本机可控的自动化流程。</p>
+        <div class="pills"><span class="pill">工作流设计</span><span class="pill">AI 视频生产</span><span class="pill">风险控制</span><span class="pill">自动交付</span><span class="pill">本地部署</span></div>
+      </div>
+      <div class="visual" aria-label="自动化工作流示意图">
+        <div class="visual-head"><span>端到端内容生产</span><span class="live"><b></b>本机运行</span></div>
+        <svg class="flow-svg" viewBox="0 0 620 390" role="img" aria-label="飞书脚本到剪辑交付的流程图">
+          <defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L6,3 z" fill="#91a19a"/></marker></defs>
+          <rect x="20" y="32" width="165" height="96" rx="10" fill="#d9f0e9"/><rect x="42" y="54" width="62" height="10" rx="5" fill="#0c756d"/><rect x="42" y="78" width="115" height="8" rx="4" fill="#6ca99e"/><rect x="42" y="98" width="90" height="8" rx="4" fill="#6ca99e"/><text x="42" y="155" fill="#15201f" font-size="15" font-family="sans-serif">脚本与需求</text>
+          <rect x="230" y="32" width="165" height="96" rx="10" fill="#fff1df"/><circle cx="259" cy="72" r="17" fill="#de6b4f"/><path d="M252 72h14M259 65v14" stroke="#fff" stroke-width="3"/><rect x="286" y="61" width="78" height="8" rx="4" fill="#c98670"/><rect x="286" y="84" width="55" height="8" rx="4" fill="#c98670"/><text x="252" y="155" fill="#15201f" font-size="15" font-family="sans-serif">提取与审核</text>
+          <rect x="440" y="32" width="165" height="96" rx="10" fill="#e8f1f6"/><polygon points="474,57 501,73 474,89" fill="#2376a4"/><rect x="514" y="62" width="60" height="8" rx="4" fill="#79a8bd"/><rect x="514" y="86" width="44" height="8" rx="4" fill="#79a8bd"/><text x="463" y="155" fill="#15201f" font-size="15" font-family="sans-serif">生成任务队列</text>
+          <path d="M186 80H226" stroke="#91a19a" stroke-width="2.5" marker-end="url(#arrow)"/><path d="M396 80H436" stroke="#91a19a" stroke-width="2.5" marker-end="url(#arrow)"/>
+          <rect x="125" y="230" width="165" height="96" rx="10" fill="#f4e7b8"/><rect x="150" y="251" width="110" height="46" rx="7" fill="#f3bd54"/><circle cx="173" cy="274" r="8" fill="#fff"/><rect x="190" y="266" width="46" height="7" rx="3" fill="#fff"/><rect x="190" y="281" width="32" height="7" rx="3" fill="#fff"/><text x="148" y="353" fill="#15201f" font-size="15" font-family="sans-serif">下载与命名</text>
+          <rect x="335" y="230" width="165" height="96" rx="10" fill="#e8ebf8"/><rect x="360" y="252" width="116" height="44" rx="7" fill="#6172b2"/><rect x="374" y="263" width="38" height="22" rx="3" fill="#cbd4fb"/><rect x="420" y="263" width="38" height="22" rx="3" fill="#e78a70"/><text x="360" y="353" fill="#15201f" font-size="15" font-family="sans-serif">剪辑软件媒体库</text>
+          <path d="M522 129C522 183 208 174 208 226" fill="none" stroke="#91a19a" stroke-width="2.5" marker-end="url(#arrow)"/><path d="M291 278H331" stroke="#91a19a" stroke-width="2.5" marker-end="url(#arrow)"/>
+        </svg>
+      </div>
+    </section>
+
+    <section id="value">
+      <h2>解决的不是“生成一条视频”，而是交付过程失控</h2>
+      <p class="section-intro">内容团队真正耗时的环节，通常发生在脚本理解、素材匹配、人工重复提交、结果命名与交接。项目将这些环节拆成可观察、可审核的本地流程。</p>
+      <div class="metric-grid">
+        <article class="metric"><strong>4 类</strong><p>统一处理视频、图片、去字幕与飞书内容提取，减少不同入口造成的操作差异。</p></article>
+        <article class="metric"><strong>单账号串行</strong><p>同一账号严格排队，避免网页任务卡片错绑、重复扣费或错误下载。</p></article>
+        <article class="metric"><strong>148 项</strong><p>自动化检查覆盖参数校验、幂等提交、下载完整性、素材边界与失败终止。</p></article>
+      </div>
+    </section>
+
+    <section id="flow">
+      <h2>从需求到可剪辑素材的五步闭环</h2>
+      <p class="section-intro">点击任一步可查看该环节的设计重点。飞书内容提取与视频生成保持独立，先审核、后确认，避免把不完整脚本直接变成付费任务。</p>
+      <div class="step-grid" id="steps">
+        <button class="step active" type="button" data-detail="读取飞书 Sheets、文档或 Wiki 中的脚本与参数；将中文列名映射为结构化字段，保留原始行号便于审核。"><span class="step-number">1</span><h3>读取需求</h3><p>飞书链接识别与结构化提取</p></button>
+        <button class="step" type="button" data-detail="将每行脚本、IP 角色、产品、素材提示与生成参数整理为审核计划。缺少脚本或角色会明确标红，不猜测、不自动提交。"><span class="step-number">2</span><h3>人工审核</h3><p>先确认计划，再允许生成</p></button>
+        <button class="step" type="button" data-detail="根据所选模型显示对应的比例、清晰度和视频秒数；前端、Bridge 与 CLI 三层复核，避免网页不支持的组合。"><span class="step-number">3</span><h3>受控生成</h3><p>模型能力与付费确认双校验</p></button>
+        <button class="step" type="button" data-detail="本地 Bridge 严格串行轮询每个任务。提交结果不明、登录失效或网页结构变化时停止，不以重试换取不确定性。"><span class="step-number">4</span><h3>追踪下载</h3><p>绑定任务身份，验证结果文件</p></button>
+        <button class="step" type="button" data-detail="视频完成后按“日期_IP角色_口播序号”命名，去重复制到交付目录，再导入当前剪辑草稿的媒体库。"><span class="step-number">5</span><h3>剪辑交付</h3><p>统一命名、提醒与本地导入</p></button>
+      </div>
+      <div class="detail" id="detail">读取飞书 Sheets、文档或 Wiki 中的脚本与参数；将中文列名映射为结构化字段，保留原始行号便于审核。</div>
+    </section>
+
+    <section id="role">
+      <h2>项目中的职责与判断</h2>
+      <div class="role-grid">
+        <article class="role role-a"><h3>我负责的部分</h3><ul><li>梳理内容团队从脚本到成片的真实操作链路</li><li>设计本地 n8n 画布、CLI、Bridge 的分层架构</li><li>将网页侧模型能力转化为受限表单和参数校验</li><li>实现任务串行、幂等、状态追踪、下载与交付命名</li></ul></article>
+        <article class="role role-b"><h3>关键设计判断</h3><ul><li>没有公开 API 时，复用受控浏览器 CLI，不伪造平台接口</li><li>付费操作必须显式确认；状态不明时终止，不自动重试</li><li>飞书提取走官方只读接口，不抓浏览器 Cookie 或页面 DOM</li><li>账号、密钥、登录态、真实素材和任务数据全部留在本机</li></ul></article>
+      </div>
+    </section>
+
+    <section id="demo">
+      <h2>与 HR 沟通时，可用三分钟讲清楚</h2>
+      <div class="demo">
+        <article class="demo-card"><ol class="timeline"><li><time>0:00</time><p><strong>问题：</strong>脚本、参考图、生成网页与剪辑交付分散，重复操作多，出错后难追踪。</p></li><li><time>0:40</time><p><strong>方案：</strong>展示上方五步流程，说明飞书提取先只读审核，确认后才进入生成。</p></li><li><time>1:30</time><p><strong>可靠性：</strong>强调模型参数受限、单账号串行、幂等键和未知状态不重试。</p></li><li><time>2:10</time><p><strong>交付：</strong>成片自动下载、按角色命名、进入剪辑媒体库，减少人工搬运。</p></li><li><time>2:40</time><p><strong>边界：</strong>本地部署，凭据不打包；飞书必须由具备文档权限的内部应用读取。</p></li></ol></article>
+        <aside class="demo-card"><h3 style="margin-top:0">项目成熟度</h3><p class="note">这是一套可运行的本机工作流，不是概念原型。它也明确保留人工审核和授权边界，适合进入真实内容生产环节后逐步扩展。</p><h3>HR 可追问</h3><p style="color:var(--muted)">“你如何让 AI 自动化既高效又不失控？”</p><p><strong>回答重点：</strong>将高风险操作拆成“读取、审核、确认、执行、交付”五个状态；让可恢复的故障自动处理，让会影响费用和归属的不确定状态停止并交给人确认。</p></aside>
+      </div>
+    </section>
+
+    <footer class="footer">离线展示包 · 已脱敏 · 不含账号、密码、Cookie、飞书密钥、真实项目素材或生产任务记录</footer>
+  </main>
+  <script>
+    const detail = document.querySelector('#detail');
+    document.querySelectorAll('.step').forEach((step) => {
+      step.addEventListener('click', () => {
+        document.querySelectorAll('.step').forEach((item) => item.classList.remove('active'));
+        step.classList.add('active');
+        detail.textContent = step.dataset.detail;
+      });
+    });
+  </script>
+</body>
+</html>

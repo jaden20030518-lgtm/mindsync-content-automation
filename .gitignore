@@ -1,0 +1,52 @@
+# Local credentials and browser state
+.mcp.json
+.mindsync-profile/
+.env
+.env.*
+!.env.example
+auth-state.json
+**/auth-state.json
+**/*token*
+**/*cookie*
+
+# Python environments, caches, and build output
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.py[cod]
+**/build/
+**/dist/
+**/*.egg-info/
+
+# n8n/Node runtime and dependency trees
+work/mindsync-canvas/n8n/node_modules/
+work/mindsync-canvas/n8n/runtime/
+work/mindsync-canvas/state/
+work/mindsync-canvas/n8n/.n8n/
+work/mindsync-canvas/n8n/.cache/
+work/mindsync-canvas/xlsx-inspect/node_modules
+
+# Local inputs, downloaded assets, generated files, and benchmark data
+work/mindsync-canvas/input/*
+!work/mindsync-canvas/input/.gitkeep
+work/mindsync-canvas/xlsx-inspect/extracted-media/
+work/mindsync-canvas/xlsx-inspect/output/
+outputs/mindsync-assets/
+outputs/mindsync-canvas/
+outputs/mindsync-delivery/
+outputs/mindsync-benchmark/
+outputs/**/*.part
+
+# Logs, databases, archives, and OS metadata
+**/*.log
+**/*.sqlite3
+**/*.sqlite3-*
+*.tar.gz
+*.zip
+.DS_Store
+**/.DS_Store
+
+# Handoff bundles are generated artifacts; build them locally when needed.
+handoff/

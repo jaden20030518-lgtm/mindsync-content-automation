@@ -1,0 +1,16 @@
+{
+  "name": "mindsync-local-canvas",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Loopback-only n8n canvas for a single MindSync account",
+  "engines": {
+    "node": ">=22.22"
+  },
+  "scripts": {
+    "start": "n8n start",
+    "import:workflow": "n8n import:workflow --input=workflows/mindsync-local-canvas.json"
+  },
+  "dependencies": {
+    "n8n": "2.33.7"
+  }
+}
