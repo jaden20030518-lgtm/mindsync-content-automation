@@ -36,7 +36,7 @@ DEFAULT_PROFILE = str(
     else "~/.mindsync-profile"
 )
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:8787"
-BRIDGE_TIMEOUT_SECONDS = 3600
+BRIDGE_TIMEOUT_SECONDS = 30
 
 
 class InvalidParams(ValueError):
@@ -168,7 +168,7 @@ BATCH_ITEM = {
 }
 BATCH_PREPARE = {
     "ip_role": _IP_ROLE,
-    "asset": _ASSETS,
+    "asset": {**_ASSETS, "maxItems": 10},
     "asset_strategy": {
         "type": "string",
         "enum": ["manual", "none"],
@@ -466,10 +466,10 @@ TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "submit_video_batch",
-        "提交已经审核的 Bridge 视频批次。必须传 batch_id 和 confirm=true；只在首条上传参考素材，后续条目复用素材，任一条状态未知即停止。",
+        "提交已经审核的 Bridge 视频批次并立即返回 submitting。必须传 batch_id 和 confirm=true；同一 batch_id 重放只返回当前状态，不会重复提交。只在首条上传参考素材，后续条目复用素材，任一条状态未知即停止。",
         BATCH_SUBMIT,
         required=["batch_id", "confirm"],
-        annotation=_annotation(read_only=False, destructive=True, idempotent=False),
+        annotation=_annotation(read_only=False, destructive=True, idempotent=True),
     ),
     _tool(
         "get_video_batch",

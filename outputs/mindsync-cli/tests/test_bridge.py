@@ -542,14 +542,57 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["job"]["status"] for item in prepared["items"]], ["review_required", "review_required"])
         self.assertEqual(runner.calls, [])
 
-        response = await bridge.submit_video_batch(prepared["id"], confirm=True)
+        accepted = await bridge.submit_video_batch(prepared["id"], confirm=True)
+        self.assertEqual(accepted["status"], "submitting")
+        await bridge.wait_for_batch_submission(prepared["id"])
+        response = bridge.public_batch(bridge.get_batch(prepared["id"]))
         self.assertEqual(response["status"], "processing")
         self.assertEqual([item["job"]["remote_task_id"] for item in response["items"]], ["batch-remote-1", "batch-remote-2"])
+        self.assertEqual([item["count"] for item in response["items"]], [1, 1])
         call = runner.calls[0]
         self.assertIn("generate-video-batch", call)
         self.assertEqual(call.count("--asset"), 0)
         self.assertTrue(Path(call[call.index("--batch-file") + 1]).suffix == ".json")
         self.assertFalse(Path(call[call.index("--batch-file") + 1]).exists())
+        bridge.store.close()
+
+    async def test_concurrent_batch_submit_claims_only_one_paid_submission(self):
+        runner = BatchRunner(
+            items=[
+                {
+                    "index": 0,
+                    "name": "第一段",
+                    "status": "processing",
+                    "task_id": "batch-remote-1",
+                    "result_fingerprint": "batch-fingerprint-1",
+                }
+            ]
+        )
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, runner)
+        prepared, _ = await bridge.prepare_video_batch(
+            mindsync_bridge.VideoBatchPrepareRequest(
+                ip_role="李诞",
+                asset_strategy="none",
+                items=[{"prompt": "第一段", "duration_seconds": 4}],
+            ),
+            "batch-concurrent-submit",
+        )
+
+        first, second = await asyncio.gather(
+            bridge.submit_video_batch(prepared["id"], confirm=True),
+            bridge.submit_video_batch(prepared["id"], confirm=True),
+        )
+
+        self.assertEqual(first["status"], "submitting")
+        self.assertEqual(second["status"], "submitting")
+        self.assertEqual(
+            sorted([first["idempotent_replay"], second["idempotent_replay"]]),
+            [False, True],
+        )
+        self.assertEqual(len(bridge._batch_tasks), 1)
+        await bridge.wait_for_batch_submission(prepared["id"])
+        batch_calls = [call for call in runner.calls if "generate-video-batch" in call]
+        self.assertEqual(len(batch_calls), 1)
         bridge.store.close()
 
     async def test_batch_stop_marks_unsubmitted_items_unknown_without_another_submit(self):
@@ -577,7 +620,10 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
             ),
             "batch-stop",
         )
-        response = await bridge.submit_video_batch(prepared["id"], confirm=True)
+        accepted = await bridge.submit_video_batch(prepared["id"], confirm=True)
+        self.assertEqual(accepted["status"], "submitting")
+        await bridge.wait_for_batch_submission(prepared["id"])
+        response = bridge.public_batch(bridge.get_batch(prepared["id"]))
         self.assertEqual(response["status"], "submission_unknown")
         self.assertEqual(response["items"][0]["job"]["status"], "processing")
         self.assertEqual(response["items"][1]["job"]["status"], "submission_unknown")
@@ -604,13 +650,13 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(health["account_busy"])
         self.assertEqual(health["account_operation"], regular["id"])
 
-        batch_task = asyncio.create_task(
-            bridge.submit_video_batch(prepared["id"], confirm=True)
-        )
+        accepted = await bridge.submit_video_batch(prepared["id"], confirm=True)
+        self.assertEqual(accepted["status"], "submitting")
         await asyncio.sleep(0.02)
         self.assertFalse(runner.batch_started.is_set())
         runner.release_regular.set()
-        await asyncio.gather(regular_task, batch_task)
+        await regular_task
+        await bridge.wait_for_batch_submission(prepared["id"])
 
         self.assertTrue(runner.batch_started.is_set())
         self.assertEqual(runner.maximum_active, 1)
@@ -633,6 +679,7 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
             "batch-completion",
         )
         await bridge.submit_video_batch(prepared["id"], confirm=True)
+        await bridge.wait_for_batch_submission(prepared["id"])
         await bridge.process_next()
         await bridge.process_next()
 
@@ -751,7 +798,10 @@ class BridgeApiTests(unittest.TestCase):
             self.assertEqual(denied.status_code, 409)
             submitted = client.post(f"/v1/batches/{batch_id}/submit", json={"confirm": True})
             self.assertEqual(submitted.status_code, 202)
-            self.assertEqual(submitted.json()["status"], "processing")
+            self.assertEqual(submitted.json()["status"], "submitting")
+            replay = client.post(f"/v1/batches/{batch_id}/submit", json={"confirm": True})
+            self.assertEqual(replay.status_code, 202)
+            self.assertTrue(replay.json()["idempotent_replay"])
             status_response = client.get(f"/v1/batches/{batch_id}")
             self.assertEqual(status_response.status_code, 200)
             self.assertEqual(len(status_response.json()["items"]), 2)

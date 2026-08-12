@@ -553,6 +553,21 @@ class JobStore:
             assert batch is not None
             return batch
 
+    def claim_batch_submission(self, batch_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """Atomically claim a reviewed batch for its one paid submission."""
+        now = time.time()
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                UPDATE batches
+                SET status = 'submitting', submitted_at = ?, updated_at = ?
+                WHERE id = ? AND status = 'review_required'
+                """,
+                (now, now, batch_id),
+            )
+            self._connection.commit()
+            return self.get_batch(batch_id), cursor.rowcount == 1
+
     def update_batch_item(self, batch_id: str, item_index: int, *, status_value: str) -> None:
         with self._lock:
             self._connection.execute(
@@ -621,6 +636,7 @@ class MindSyncBridge:
         self._runner = runner or _default_cli_runner
         self._queue: asyncio.Queue[str | None] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
+        self._batch_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_job_id: str | None = None
         # The CLI also holds a profile-level cross-process lock, but the
         # Bridge must queue calls before they reach it.  Otherwise a regular
@@ -664,6 +680,9 @@ class MindSyncBridge:
             self._worker = asyncio.create_task(self._worker_loop(), name="mindsync-bridge-worker")
 
     async def stop(self) -> None:
+        if self._batch_tasks:
+            await asyncio.gather(*tuple(self._batch_tasks.values()), return_exceptions=True)
+            self._batch_tasks.clear()
         if self._worker is not None:
             self._queue.put_nowait(None)
             await self._worker
@@ -707,18 +726,51 @@ class MindSyncBridge:
     async def submit_video_batch(self, batch_id: str, *, confirm: bool) -> dict[str, Any]:
         if confirm is not True:
             raise ValueError("confirm must be the boolean value true before a batch can be submitted.")
-        batch = self.store.get_batch(batch_id)
+        batch, claimed = self.store.claim_batch_submission(batch_id)
         if batch is None:
             raise KeyError(batch_id)
-        if batch["status"] != "review_required":
+        if not claimed:
+            if batch["submitted_at"] is not None:
+                return self.public_batch(batch, idempotent_replay=True)
             raise ValueError(f"batch is not awaiting review: {batch['status']}")
-        self.store.update_batch(batch_id, status_value="submitting", submitted=True)
-        self._active_job_id = f"batch:{batch_id}"
+        task = asyncio.create_task(
+            self._process_batch_submission(batch_id, batch),
+            name=f"mindsync-batch-submit:{batch_id}",
+        )
+        self._batch_tasks[batch_id] = task
+        task.add_done_callback(lambda _task, key=batch_id: self._batch_tasks.pop(key, None))
+        return self.public_batch(batch)
+
+    async def _process_batch_submission(
+        self, batch_id: str, batch: dict[str, Any]
+    ) -> None:
         try:
-            result = await self._run_batch_submit(batch)
-        finally:
-            self._active_job_id = None
-        return result
+            await self._run_batch_submit(batch)
+        except asyncio.CancelledError:
+            current = self.store.get_batch(batch_id)
+            if current is not None and current["status"] == "submitting":
+                self._stop_batch(
+                    current,
+                    "BRIDGE_STOPPED_DURING_BATCH_SUBMISSION",
+                    "Bridge stopped while the batch was submitting; it will not retry.",
+                    submitted_items=set(),
+                )
+            raise
+        except Exception:
+            current = self.store.get_batch(batch_id)
+            if current is not None and current["status"] == "submitting":
+                self._stop_batch(
+                    current,
+                    "BATCH_INTERNAL_ERROR",
+                    "Bridge could not safely finish the batch submission; it will not retry.",
+                    submitted_items=set(),
+                )
+
+    async def wait_for_batch_submission(self, batch_id: str) -> None:
+        """Wait for an accepted batch submit; used by shutdown and deterministic tests."""
+        task = self._batch_tasks.get(batch_id)
+        if task is not None:
+            await task
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         return self.store.get(job_id)
@@ -797,6 +849,7 @@ class MindSyncBridge:
                     "index": item["item_index"],
                     "name": item["name"],
                     "duration_seconds": item["duration_seconds"],
+                    "count": item["job"]["payload"].get("count", 1) if item["job"] else 1,
                     "prompt_sha256_prefix": item["prompt_sha256_prefix"],
                     "status": item["status"],
                     "job": self.public_job(item["job"]) if item["job"] else None,
@@ -1414,10 +1467,7 @@ def create_app(
         try:
             yield
         finally:
-            if start_worker:
-                await bridge.stop()
-            else:
-                bridge.store.close()
+            await bridge.stop()
 
     app = FastAPI(
         title="MindSync Local Bridge",

@@ -267,6 +267,9 @@ const batchItemFields = (durations) => Array.from({ length: 10 }, (_, index) => 
     (number === 1
       ? dropdown(`第 ${number} 段时长`, `item_${number}_duration`, durations, durations[0])
       : optionalDropdown(`第 ${number} 段时长`, `item_${number}_duration`, durations, durations[0])),
+    (number === 1
+      ? dropdown(`第 ${number} 段生成数量`, `item_${number}_count`, videoCounts, '1')
+      : optionalDropdown(`第 ${number} 段生成数量`, `item_${number}_count`, videoCounts, '1')),
   ];
 }).flat();
 
@@ -342,8 +345,10 @@ for (let number = 1; number <= 10; number += 1) {
   const prompt = String(source[\`item_\${number}_prompt\`] || '').trim();
   if (!prompt) continue;
   const duration = Number(source[\`item_\${number}_duration\`]);
+  const count = Number(source[\`item_\${number}_count\`] || 1);
   if (!Number.isInteger(duration) || !capabilities.durations.includes(String(duration))) throw new Error(\`item \${number} duration is not supported by \${model}\`);
-  items.push({ name: String(source[\`item_\${number}_name\`] || '').trim() || \`第\${number}段\`, prompt, duration_seconds: duration, count: 1 });
+  if (!Number.isInteger(count) || count < 1 || count > 5) throw new Error(\`item \${number} count must be 1 to 5\`);
+  items.push({ name: String(source[\`item_\${number}_name\`] || '').trim() || \`第\${number}段\`, prompt, duration_seconds: duration, count });
 }
 if (items.length === 0) throw new Error('at least one batch item is required');
 const body = {
@@ -390,10 +395,17 @@ const formatBatchReview = {
   parameters: {
     jsCode: `const batch = $json;
 const escape = (value) => String(value ?? '').replace(/[&<>\"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', "'": '&#39;' })[character]);
-const assets = (batch.assets || []).map((value, index) => \`<li><strong>@素材\${index + 1}</strong> \${escape(value)}</li>\`).join('') || '<li>不使用素材</li>';
-const items = (batch.items || []).map((item) => \`<tr><td>\${item.index + 1}</td><td>\${escape(item.name)}</td><td>\${item.duration_seconds}s</td><td><code>\${escape(item.prompt_sha256_prefix)}</code></td></tr>\`).join('');
+const counters = { image: 0, video: 0, audio: 0, other: 0 };
+const assets = (batch.assets || []).map((value) => {
+  const path = String(value);
+  const type = /\.(png|jpe?g|webp|gif|heic)$/i.test(path) ? 'image' : /\.(mp4|mov|m4v|webm)$/i.test(path) ? 'video' : /\.(mp3|wav|m4a|aac|flac|ogg)$/i.test(path) ? 'audio' : 'other';
+  counters[type] += 1;
+  const labels = { image: '图片', video: '视频', audio: '音频', other: '素材' };
+  return \`<li><strong>@\${labels[type]}\${counters[type]}</strong> \${escape(value)}</li>\`;
+}).join('') || '<li>不使用素材</li>';
+const items = (batch.items || []).map((item) => \`<tr><td>\${item.index + 1}</td><td>\${escape(item.name)}</td><td>\${item.duration_seconds}s</td><td>\${item.count || 1}</td><td><code>\${escape(item.prompt_sha256_prefix)}</code></td></tr>\`).join('');
 const settings = batch.settings || {};
-const reviewHtml = \`<section><p><strong>批次 ID：</strong><code>\${escape(batch.id)}</code></p><p><strong>IP 角色：</strong>\${escape(batch.ip_role)}</p><p><strong>模型：</strong>\${escape(settings.model)}　<strong>参考：</strong>\${escape(settings.reference_mode)}　<strong>比例：</strong>\${escape(settings.ratio)}　<strong>分辨率：</strong>\${escape(settings.resolution)}</p><h3>素材顺序</h3><ol>\${assets}</ol><h3>待提交分段</h3><table><thead><tr><th>#</th><th>名称</th><th>时长</th><th>提示词摘要</th></tr></thead><tbody>\${items}</tbody></table><p>提交后将只启动一次浏览器会话；第 1 条上传上述素材，后续条目复用素材。任一条身份未知会立即停止剩余提交。</p></section>\`;
+const reviewHtml = \`<section><p><strong>批次 ID：</strong><code>\${escape(batch.id)}</code></p><p><strong>IP 角色：</strong>\${escape(batch.ip_role)}</p><p><strong>模型：</strong>\${escape(settings.model)}　<strong>参考：</strong>\${escape(settings.reference_mode)}　<strong>比例：</strong>\${escape(settings.ratio)}　<strong>分辨率：</strong>\${escape(settings.resolution)}</p><h3>素材顺序</h3><ol>\${assets}</ol><h3>待提交分段</h3><table><thead><tr><th>#</th><th>名称</th><th>时长</th><th>数量</th><th>提示词摘要</th></tr></thead><tbody>\${items}</tbody></table><p>提交后将只启动一次浏览器会话；第 1 条上传上述素材，后续条目复用素材。任一条身份未知会立即停止剩余提交。</p></section>\`;
 return [{ json: { ...batch, review_html: reviewHtml } }];`,
   },
   id: 'format-video-batch-review',

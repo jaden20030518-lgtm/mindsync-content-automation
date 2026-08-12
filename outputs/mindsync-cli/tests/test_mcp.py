@@ -170,6 +170,7 @@ class McpProtocolTests(unittest.TestCase):
             ("prepare_video", {"prompt": "x", "duration_seconds": 3}, "minimum"),
             ("prepare_video", {"prompt": "x", "count": 6}, "maximum"),
             ("prepare_video", {"prompt": "x", "asset": [1]}, "string"),
+            ("prepare_video_batch", {"ip_role": "李诞", "items": [{"prompt": "x", "duration_seconds": 4}], "idempotency_key": "batch", "asset": ["x"] * 11}, "maximum"),
             ("prepare_image", {"prompt": "x", "ratio": "5:7"}, "allowed"),
             ("generate_video", {"prompt": "x", "confirm": True, "wait_seconds": 46}, "maximum"),
             ("download_person_asset", {"asset_id": "../../private"}, "format"),

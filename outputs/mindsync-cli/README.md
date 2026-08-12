@@ -278,11 +278,11 @@ codex mcp add mindsync -- /usr/bin/env -C "/absolute/path/to/mindsync-cli" "/abs
 codex mcp list
 ```
 
-当前 schema 提供 19 个工具，去字幕相关工具为：
+当前 schema 提供 22 个工具，去字幕相关工具为：
 
 `doctor_remove_subtitles`、`prepare_remove_subtitles`、`remove_subtitles`、`status_latest_remove_subtitles`、`download_latest_remove_subtitles`。
 
-其余工具覆盖图片/视频生成、人物资产、XLSX 资产匹配和最近结果测速；完整清单以 `tools/list` 为准。`remove_subtitles` 必须同时传 JSON 布尔值 `allow_upload=true` 和 `confirm=true`。
+其余工具覆盖图片/视频生成、人物资产、XLSX 资产匹配和最近结果测速；批量视频使用 `prepare_video_batch`、`submit_video_batch`、`get_video_batch` 三个工具，完整清单以 `tools/list` 为准。批量必须先审核 `prepare_video_batch` 返回的计划，再单独传 JSON 布尔值 `confirm=true` 调用 `submit_video_batch`；提交后只用 `get_video_batch` 查询，不能重新调用 prepare 或 submit 代替状态查询。`remove_subtitles` 必须同时传 JSON 布尔值 `allow_upload=true` 和 `confirm=true`。
 
 工具清单以 MCP 的 `tools/list` 响应为准；不要依赖客户端缓存的旧列表。更新 MCP 后请重启 Codex，或新建一个任务，再执行 `/mcp` 检查 schema。MCP 生成也必须显式传 `confirm=true`，素材上传必须显式传 `allow_upload=true`（正式生成的 `confirm=true` 同时授权上传）。
 

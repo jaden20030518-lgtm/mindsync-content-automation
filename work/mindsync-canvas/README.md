@@ -96,7 +96,7 @@ Bridge 返回 `review_required` 的 `batch_id` 后，必须由人工审核，再
 {"kind":"video_batch","action":"submit","batch_id":"<batch_id>","confirm":true}
 ```
 
-随后每 5 秒查询 `GET /v1/batches/<batch_id>`。`submitting`、`processing` 会继续等待，`completed` 返回每个子任务的下载链接和本地路径；`submission_unknown`、`auth_required`、`page_drift` 或 `failed` 立即终止，不自动重试。`idempotency_key` 必须在同一审核计划的网络重试中保持不变，避免重复创建付费批次。
+提交接口只做异步受理并立即返回 `submitting`，不会让 n8n 或 MCP 一直占着 HTTP 连接等待整批网页点击完成。同一 `batch_id` 的网络重放只返回当前状态，不会启动第二次浏览器会话。随后每 5 秒查询 `GET /v1/batches/<batch_id>`。`submitting`、`processing` 会继续等待，`completed` 返回每个子任务的下载链接和本地路径；`submission_unknown`、`auth_required`、`page_drift` 或 `failed` 立即终止，不自动重试。`idempotency_key` 必须在同一审核计划的网络重试中保持不变，避免重复创建付费批次。
 
 表单首屏可选 `video`、`image`、`subtitle_removal` 或 `feishu_extract`。图片和视频继续进入模型页及该模型专属的能力参数页；去字幕会跳过模型、比例、分辨率和时长选项，直接要求一个本地视频路径和明确确认。视频参数页必须填写 `IP 角色`，用于成片命名；图片任务不需要该字段。生成参数页接受模糊需求，工作流会补齐主体清晰、构图、光线、稳定性等提示词约束；比例、分辨率、数量和视频时长均为下拉选项，不能自由填写。素材策略可选自动、手动或不使用；自动模式只在允许目录内按需求匹配最近素材。参考模式可选自动、全能参考或首尾帧；自动模式会根据模型标签、需求词和素材情况选择。每个模型有独立的能力节点，后续同步网页能力时只需更新对应节点。视频时长下拉按所选模型读取，不再统一显示 `4–15` 秒；Webhook、Bridge 和 CLI 会再次校验模型与时长组合。选择“使用默认模型”会交由 CLI 按任务类型使用默认模型。
 

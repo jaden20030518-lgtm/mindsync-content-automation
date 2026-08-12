@@ -260,6 +260,169 @@ class CliSafetyTests(unittest.TestCase):
             self.assertEqual(result["video"]["duration_seconds"], 4.0)
             browser.assert_not_called()
 
+    def test_video_batch_requires_confirmation_before_browser_launch(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = Path(temp_dir) / "batch.json"
+            plan.write_text(
+                json.dumps([{"prompt": "第一段", "duration_seconds": 4}]),
+                encoding="utf-8",
+            )
+            args = Namespace(
+                confirm=False,
+                batch_file=str(plan),
+                profile="/tmp/unused",
+                headless=True,
+                timeout_ms=1000,
+                asset=[],
+                ratio="9:16",
+                model=mindsync_cli.DEFAULT_MODEL,
+                reference_mode="全能参考",
+                resolution="720p",
+                count=1,
+                mute=None,
+                wait_seconds=1,
+            )
+            with patch.object(mindsync_cli, "browser_session") as browser:
+                with self.assertRaises(mindsync_cli.CliError) as raised:
+                    mindsync_cli.command_generate_video_batch(args)
+            self.assertEqual(raised.exception.code, "CONFIRMATION_REQUIRED")
+            browser.assert_not_called()
+
+    def test_video_batch_uploads_once_and_reuses_one_browser_session(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = Path(temp_dir) / "batch.json"
+            plan.write_text(
+                json.dumps(
+                    [
+                        {"name": "第一段", "prompt": "提示词一", "duration_seconds": 4},
+                        {"name": "第二段", "prompt": "提示词二", "duration_seconds": 5},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            args = Namespace(
+                confirm=True,
+                batch_file=str(plan),
+                profile="/tmp/unused",
+                headless=True,
+                timeout_ms=1000,
+                asset=["/tmp/图片1.png", "/tmp/视频1.mp4"],
+                ratio="9:16",
+                model=mindsync_cli.DEFAULT_MODEL,
+                reference_mode="全能参考",
+                resolution="720p",
+                count=1,
+                mute=None,
+                wait_seconds=1,
+            )
+            page = object()
+            prepared = {"settings": {"model": args.model}}
+            submitted = [
+                {"index": 0, "status": "processing", "task_id": "remote-1"},
+                {"index": 1, "status": "processing", "task_id": "remote-2"},
+            ]
+            with (
+                patch.object(
+                    mindsync_cli,
+                    "browser_session",
+                    return_value=contextlib.nullcontext(object()),
+                ) as browser,
+                patch.object(mindsync_cli, "first_page", return_value=page),
+                patch.object(mindsync_cli, "validated_assets", return_value=[]),
+                patch.object(
+                    mindsync_cli, "prepare_generation", return_value=prepared
+                ) as first_prepare,
+                patch.object(
+                    mindsync_cli,
+                    "prepare_following_video_generation",
+                    return_value=prepared,
+                ) as following_prepare,
+                patch.object(
+                    mindsync_cli, "_submit_prepared_video", side_effect=submitted
+                ) as submit,
+            ):
+                result = mindsync_cli.command_generate_video_batch(args)
+
+            self.assertEqual(result["status"], "submitted")
+            self.assertEqual(len(result["items"]), 2)
+            browser.assert_called_once()
+            first_args = first_prepare.call_args.args[1]
+            following_args = following_prepare.call_args.args[1]
+            self.assertEqual(first_args.asset, args.asset)
+            self.assertTrue(first_args.allow_upload)
+            self.assertEqual(following_args.asset, [])
+            self.assertFalse(following_args.allow_upload)
+            self.assertEqual(submit.call_count, 2)
+
+    def test_video_batch_stops_before_preparing_another_item_after_unknown_submit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            plan = Path(temp_dir) / "batch.json"
+            plan.write_text(
+                json.dumps(
+                    [
+                        {"prompt": "提示词一", "duration_seconds": 4},
+                        {"prompt": "提示词二", "duration_seconds": 5},
+                        {"prompt": "提示词三", "duration_seconds": 6},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            args = Namespace(
+                confirm=True,
+                batch_file=str(plan),
+                profile="/tmp/unused",
+                headless=True,
+                timeout_ms=1000,
+                asset=[],
+                ratio="9:16",
+                model=mindsync_cli.DEFAULT_MODEL,
+                reference_mode="全能参考",
+                resolution="720p",
+                count=1,
+                mute=None,
+                wait_seconds=1,
+            )
+            unknown = mindsync_cli.CliError(
+                "SUBMITTED_STATUS_UNKNOWN",
+                "second item identity is unknown",
+                details={"submitted": True, "item_index": 1, "retry_safe": False},
+            )
+            with (
+                patch.object(
+                    mindsync_cli,
+                    "browser_session",
+                    return_value=contextlib.nullcontext(object()),
+                ),
+                patch.object(mindsync_cli, "first_page", return_value=object()),
+                patch.object(mindsync_cli, "validated_assets", return_value=[]),
+                patch.object(
+                    mindsync_cli,
+                    "prepare_generation",
+                    return_value={"settings": {}},
+                ),
+                patch.object(
+                    mindsync_cli,
+                    "prepare_following_video_generation",
+                    return_value={"settings": {}},
+                ) as following_prepare,
+                patch.object(
+                    mindsync_cli,
+                    "_submit_prepared_video",
+                    side_effect=[
+                        {"index": 0, "status": "processing", "task_id": "remote-1"},
+                        unknown,
+                    ],
+                ) as submit,
+            ):
+                result = mindsync_cli.command_generate_video_batch(args)
+
+            self.assertEqual(result["status"], "stopped")
+            self.assertEqual(result["submitted_count"], 1)
+            self.assertEqual(result["stopped"]["code"], "SUBMITTED_STATUS_UNKNOWN")
+            self.assertFalse(result["stopped"]["retry_safe"])
+            self.assertEqual(following_prepare.call_count, 1)
+            self.assertEqual(submit.call_count, 2)
+
     def test_remove_subtitles_rejects_long_video_and_requires_both_confirmations(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             video = Path(temp_dir) / "input.mov"
