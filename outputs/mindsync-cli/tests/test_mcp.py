@@ -46,8 +46,12 @@ class McpProtocolTests(unittest.TestCase):
                 "prepare_video",
                 "generate_video",
                 "prepare_video_batch",
+                "stage_video_batch",
+                "cancel_video_batch_stage",
                 "submit_video_batch",
                 "get_video_batch",
+                "compile_script_prompts",
+                "get_script_compilation",
                 "download_latest_video",
                 "status_latest_video",
                 "prepare_image",
@@ -131,7 +135,7 @@ class McpProtocolTests(unittest.TestCase):
         listed = mindsync_mcp._handle(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
         )
-        self.assertEqual(len(listed["result"]["tools"]), 22)
+        self.assertEqual(len(listed["result"]["tools"]), 26)
         self.assertEqual(listed["result"]["tools"][0]["name"], "doctor")
 
     def test_generate_without_confirmation_fails_before_browser_launch(self):
@@ -227,6 +231,10 @@ class McpProtocolTests(unittest.TestCase):
         prepared_response.__enter__.return_value.read.return_value = json.dumps(
             {"id": batch_id, "status": "review_required"}
         ).encode()
+        staged_response = MagicMock()
+        staged_response.__enter__.return_value.read.return_value = json.dumps(
+            {"id": batch_id, "status": "review_required", "staged": True}
+        ).encode()
         submitted_response = MagicMock()
         submitted_response.__enter__.return_value.read.return_value = json.dumps(
             {"id": batch_id, "status": "submitting"}
@@ -237,29 +245,95 @@ class McpProtocolTests(unittest.TestCase):
         ).encode()
         arguments = {
             "ip_role": "李诞",
+            "brand": "燕之坊",
+            "talking_head_number": 1,
+            "generation_attempt": 2,
             "asset": ["/allowed/图片1.png", "/allowed/视频1.mp4"],
             "items": [{"name": "第一段", "prompt": "提示词", "duration_seconds": 13}],
             "idempotency_key": "review-script-7",
         }
         with patch.object(
-            mindsync_mcp, "urlopen", side_effect=[prepared_response, submitted_response, status_response]
+            mindsync_mcp,
+            "urlopen",
+            side_effect=[prepared_response, staged_response, submitted_response, status_response],
         ) as opened:
             prepared = self.rpc_call("prepare_video_batch", arguments)
+            staged = self.rpc_call(
+                "stage_video_batch", {"batch_id": batch_id, "allow_upload": True}
+            )
             submitted = self.rpc_call(
                 "submit_video_batch", {"batch_id": batch_id, "confirm": True}
             )
             current = self.rpc_call("get_video_batch", {"batch_id": batch_id})
         self.assertFalse(prepared["result"]["isError"])
+        self.assertFalse(staged["result"]["isError"])
         self.assertFalse(submitted["result"]["isError"])
         self.assertFalse(current["result"]["isError"])
         prepare_request = opened.call_args_list[0].args[0]
         self.assertEqual(prepare_request.get_header("Idempotency-key"), "review-script-7")
         prepare_body = json.loads(prepare_request.data)
         self.assertEqual(prepare_body["assets"], arguments["asset"])
+        self.assertEqual(prepare_body["brand"], "燕之坊")
+        self.assertEqual(prepare_body["talking_head_number"], 1)
+        self.assertEqual(prepare_body["generation_attempt"], 2)
         self.assertNotIn("asset", prepare_body)
         self.assertNotIn("idempotency_key", prepare_body)
-        self.assertTrue(json.loads(opened.call_args_list[1].args[0].data)["confirm"])
-        self.assertEqual(opened.call_args_list[2].args[0].get_method(), "GET")
+        self.assertTrue(json.loads(opened.call_args_list[1].args[0].data)["allow_upload"])
+        self.assertTrue(json.loads(opened.call_args_list[2].args[0].data)["confirm"])
+        self.assertEqual(opened.call_args_list[3].args[0].get_method(), "GET")
+
+    def test_batch_stage_requires_boolean_upload_confirmation(self):
+        batch_id = "e" * 32
+        with patch.object(mindsync_mcp, "urlopen") as opened:
+            response = self.rpc_call(
+                "stage_video_batch", {"batch_id": batch_id, "allow_upload": False}
+            )
+        self.assertTrue(response["result"]["isError"])
+        self.assertEqual(
+            response["result"]["structuredContent"]["error"]["code"],
+            "UPLOAD_CONFIRMATION_REQUIRED",
+        )
+        opened.assert_not_called()
+
+    def test_script_compiler_tools_use_review_only_bridge_endpoints(self):
+        compilation_id = "d" * 24
+        compiled_response = MagicMock()
+        compiled_response.__enter__.return_value.read.return_value = json.dumps(
+            {"id": compilation_id, "review_required": True, "segments": []}
+        ).encode()
+        loaded_response = MagicMock()
+        loaded_response.__enter__.return_value.read.return_value = json.dumps(
+            {"id": compilation_id, "review_required": True, "segments": []}
+        ).encode()
+        arguments = {
+            "script": "原样台词。",
+            "celebrity": "李诞",
+            "reference_mode": "none",
+            "reference_assets": {
+                "base_image": "@图片1",
+                "face_image": None,
+                "motion_video": None,
+                "voice_audio": "@音频1",
+            },
+            "duration_seconds": 5,
+        }
+        with patch.object(
+            mindsync_mcp, "urlopen", side_effect=[compiled_response, loaded_response]
+        ) as opened:
+            compiled = self.rpc_call("compile_script_prompts", arguments)
+            loaded = self.rpc_call(
+                "get_script_compilation", {"compilation_id": compilation_id}
+            )
+        self.assertFalse(compiled["result"]["isError"])
+        self.assertFalse(loaded["result"]["isError"])
+        compile_request = opened.call_args_list[0].args[0]
+        self.assertTrue(compile_request.full_url.endswith("/v1/scripts/compile"))
+        self.assertNotIn("confirm", json.loads(compile_request.data))
+        self.assertTrue(
+            opened.call_args_list[1].args[0].full_url.endswith(
+                f"/v1/scripts/compilations/{compilation_id}"
+            )
+        )
 
     def test_batch_submit_requires_a_separate_boolean_confirmation(self):
         batch_id = "b" * 32

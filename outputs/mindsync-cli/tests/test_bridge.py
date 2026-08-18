@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import threading
 import unittest
@@ -91,11 +92,15 @@ class BatchRunner:
         ]
         self.stopped = stopped
         self.returncode = returncode
+        self.plan = None
 
     def __call__(self, argv, _timeout):
         self.calls.append(list(argv))
         command = next((part for part in argv if part.startswith(("generate", "status", "download"))), "")
         if command == "generate-video-batch":
+            self.plan = json.loads(
+                Path(argv[argv.index("--batch-file") + 1]).read_text(encoding="utf-8")
+            )
             payload = {"ok": self.returncode == 0, "status": "submitted", "items": self.items}
             if self.stopped is not None:
                 payload["stopped"] = self.stopped
@@ -111,6 +116,74 @@ class BatchRunner:
                 {"ok": True, "status": "downloaded", "path": str(output), "bytes": output.stat().st_size, "media_type": "video/mp4"},
             )
         raise AssertionError(f"unexpected command: {command}")
+
+
+class FakePreviewSession:
+    def __init__(self, settings, *, submit_items=None):
+        self.settings = settings
+        self.active = None
+        self.stage_calls = 0
+        self.submit_calls = 0
+        self.expire_calls = 0
+        self.closed = False
+        self.submit_items = submit_items or [
+            {
+                "index": 0,
+                "name": "第一段",
+                "status": "processing",
+                "task_id": "preview-remote-1",
+                "result_fingerprint": "preview-fingerprint-1",
+            }
+        ]
+
+    async def stage(self, batch):
+        self.stage_calls += 1
+        preview = (
+            self.settings.output_root
+            / "previews"
+            / f"batch-{batch['id']}-before-submit.png"
+        )
+        preview.parent.mkdir(parents=True, exist_ok=True)
+        preview.write_bytes(PNG_HEADER)
+        self.active = {
+            "batch_id": batch["id"],
+            "status": "ready_for_review",
+            "preview_path": str(preview),
+            "warm_browser": self.stage_calls > 1,
+            "reused": False,
+            "timings_ms": {"browser_ready": 1.0, "panel_screenshot": 2.0},
+        }
+        return dict(self.active)
+
+    async def submit(self, batch):
+        self.submit_calls += 1
+        self.active = None
+        return mindsync_bridge.CliRun(
+            0,
+            {"ok": True, "status": "submitted", "items": self.submit_items},
+        )
+
+    async def expire(self, batch_id):
+        self.expire_calls += 1
+        if self.active is None or self.active["batch_id"] != batch_id:
+            return False
+        self.active = None
+        return True
+
+    async def close(self):
+        self.closed = True
+
+    def matches(self, batch):
+        return self.active is not None and self.active["batch_id"] == batch["id"]
+
+    def state_for(self, batch_id):
+        if self.active is None or self.active["batch_id"] != batch_id:
+            return None
+        return dict(self.active)
+
+    @property
+    def browser_running(self):
+        return not self.closed
 
 
 class BlockingAccountRunner:
@@ -168,6 +241,8 @@ def make_settings(root: Path) -> mindsync_bridge.BridgeSettings:
         input_root=root / "input",
         asset_root=root / "assets",
         output_root=root / "output",
+        reference_asset_root=root / "reference-assets",
+        download_root=root / "downloads",
         poll_seconds=0.001,
         command_timeout_seconds=5,
     )
@@ -231,6 +306,31 @@ class BridgeRequestValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not accept ip_role"):
             mindsync_bridge.JobRequest(
                 kind="subtitle_removal", assets=["clip.mp4"], ip_role="李诞", confirm=True
+            )
+
+    def test_video_delivery_naming_requires_complete_metadata(self):
+        request = mindsync_bridge.JobRequest(
+            kind="video",
+            prompt="测试",
+            ip_role="李诞",
+            brand="燕之坊",
+            talking_head_number=1,
+            segment_number=2,
+            generation_attempt=3,
+            duration_seconds=12,
+            confirm=True,
+        )
+        self.assertEqual(request.brand, "燕之坊")
+        with self.assertRaisesRegex(ValueError, "duration_seconds"):
+            mindsync_bridge.JobRequest(
+                kind="video",
+                prompt="测试",
+                ip_role="李诞",
+                brand="燕之坊",
+                talking_head_number=1,
+                segment_number=2,
+                generation_attempt=3,
+                confirm=True,
             )
 
     def test_rejects_duration_not_supported_by_selected_model(self):
@@ -299,6 +399,39 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         )
         bridge.store.close()
 
+    async def test_bridge_submit_command_returns_after_remote_identity(self):
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+        job, _ = await bridge.submit(image_request(kind="video"), "early-identity")
+        command = bridge._command(job, "generate")
+        self.assertIn("--return-on-identity", command)
+        self.assertEqual(
+            command[command.index("--wait-seconds") + 1],
+            str(self.settings.batch_identity_timeout_seconds),
+        )
+        bridge.store.close()
+
+    async def test_bridge_passes_canonical_title_for_native_web_rename(self):
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+        job, _ = await bridge.submit(
+            image_request(
+                kind="video",
+                brand="燕之坊",
+                ip_role="李诞",
+                talking_head_number=1,
+                segment_number=2,
+                generation_attempt=3,
+                duration_seconds=12,
+            ),
+            "native-web-rename",
+        )
+        command = bridge._command(job, "generate")
+        self.assertIn("--task-title", command)
+        self.assertEqual(
+            command[command.index("--task-title") + 1],
+            "燕之坊_李诞_口播1_2_3_12s",
+        )
+        bridge.store.close()
+
     async def test_subtitle_removal_uses_bound_fingerprint_for_status_and_download(self):
         source = self.settings.input_root / "clip.mp4"
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -358,12 +491,35 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bridge._queue.empty())
         bridge.store.close()
 
-    async def test_public_job_preserves_ip_role_for_delivery(self):
+    async def test_public_job_preserves_delivery_naming_metadata(self):
         bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
         job, _ = await bridge.submit(
-            image_request(kind="video", ip_role="李诞"), "role-job"
+            image_request(
+                kind="video",
+                ip_role="李诞",
+                brand="燕之坊",
+                talking_head_number=1,
+                segment_number=2,
+                generation_attempt=3,
+                duration_seconds=12,
+            ),
+            "role-job",
         )
-        self.assertEqual(bridge.public_job(job)["ip_role"], "李诞")
+        public = bridge.public_job(job)
+        self.assertEqual(
+            {key: public[key] for key in (
+                "brand", "ip_role", "talking_head_number", "segment_number",
+                "generation_attempt", "duration_seconds",
+            )},
+            {
+                "brand": "燕之坊",
+                "ip_role": "李诞",
+                "talking_head_number": 1,
+                "segment_number": 2,
+                "generation_attempt": 3,
+                "duration_seconds": 12,
+            },
+        )
         bridge.store.close()
 
     async def test_rejects_assets_outside_safe_roots(self):
@@ -373,6 +529,38 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaisesRegex(ValueError, "input root"):
             await bridge.submit(image_request(assets=[str(forbidden)]), "outside")
+        bridge.store.close()
+
+    async def test_accepts_explicit_asset_inside_reference_asset_root(self):
+        reference = self.settings.reference_asset_root / "李诞" / "参考图片.png"
+        reference.parent.mkdir(parents=True, exist_ok=True)
+        reference.write_bytes(PNG_HEADER)
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+
+        job, created = await bridge.submit(
+            image_request(assets=[str(reference)]), "reference-root-explicit"
+        )
+
+        self.assertTrue(created)
+        self.assertEqual(
+            bridge.get(job["id"])["payload"]["assets"], [str(reference.resolve())]
+        )
+        bridge.store.close()
+
+    async def test_accepts_explicit_asset_inside_downloads_root(self):
+        download = self.settings.download_root / "杨雪参考视频.mp4"
+        download.parent.mkdir(parents=True, exist_ok=True)
+        download.write_bytes(b"download-root-test")
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+
+        job, created = await bridge.submit(
+            image_request(assets=[str(download)]), "downloads-root-explicit"
+        )
+
+        self.assertTrue(created)
+        self.assertEqual(
+            bridge.get(job["id"])["payload"]["assets"], [str(download.resolve())]
+        )
         bridge.store.close()
 
     async def test_auto_asset_strategy_selects_only_allowed_matching_media(self):
@@ -393,6 +581,58 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         stored = bridge.get(job["id"])
         self.assertEqual(stored["payload"]["assets"], [str(matching.resolve())])
         self.assertEqual(stored["payload"]["asset_strategy"], "auto")
+        bridge.store.close()
+
+    async def test_reference_asset_search_matches_person_directory_not_generic_filename(self):
+        reference_root = self.settings.reference_asset_root
+        li_dan = reference_root / "李诞"
+        other = reference_root / "李明"
+        li_dan.mkdir(parents=True, exist_ok=True)
+        other.mkdir(parents=True, exist_ok=True)
+        expected = {
+            (li_dan / "参考图片.png").resolve(),
+            (li_dan / "李诞参考视频.mp4").resolve(),
+            (li_dan / "李诞参考音频.MP3").resolve(),
+        }
+        for path in expected:
+            path.write_bytes(PNG_HEADER)
+        unrelated = other / "参考图片.png"
+        unrelated.write_bytes(PNG_HEADER)
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+
+        selected = {
+            Path(path) for path in bridge._select_assets("video", "李诞", limit=10)
+        }
+
+        self.assertEqual(selected, expected)
+        self.assertNotIn(unrelated.resolve(), selected)
+        self.assertEqual(bridge._select_assets("video", "李某", limit=10), [])
+        bridge.store.close()
+
+    async def test_auto_asset_strategy_prefers_ip_role_over_prompt_text(self):
+        reference_root = self.settings.reference_asset_root
+        expected = reference_root / "李诞" / "参考图片.png"
+        wrong = reference_root / "赵樱子" / "参考图片.png"
+        expected.parent.mkdir(parents=True, exist_ok=True)
+        wrong.parent.mkdir(parents=True, exist_ok=True)
+        expected.write_bytes(PNG_HEADER)
+        wrong.write_bytes(PNG_HEADER)
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+
+        job, _ = await bridge.submit(
+            image_request(
+                kind="video",
+                ip_role="李诞",
+                prompt="赵樱子面向镜头口播",
+                asset_strategy="auto",
+                asset_limit=1,
+            ),
+            "auto-assets-by-role",
+        )
+
+        self.assertEqual(
+            bridge.get(job["id"])["payload"]["assets"], [str(expected.resolve())]
+        )
         bridge.store.close()
 
     async def test_none_asset_strategy_never_selects_local_files(self):
@@ -476,6 +716,13 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             any("--task-id" in call for call in runner.calls)
         )
+        fingerprint_calls = [
+            call
+            for call in runner.calls
+            if "status-latest-image" in call or "download-latest-image" in call
+        ]
+        self.assertTrue(fingerprint_calls)
+        self.assertTrue(all("--result-fingerprint" in call for call in fingerprint_calls))
         bridge.store.close()
 
     async def test_fingerprint_mismatch_is_terminal_and_never_downloads(self):
@@ -529,6 +776,9 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         prepared, created = await bridge.prepare_video_batch(
             mindsync_bridge.VideoBatchPrepareRequest(
                 ip_role="李诞",
+                brand="燕之坊",
+                talking_head_number=1,
+                generation_attempt=2,
                 asset_strategy="none",
                 items=[
                     {"name": "第一段", "prompt": "第一段提示词", "duration_seconds": 4},
@@ -547,14 +797,113 @@ class BridgeEngineTests(unittest.IsolatedAsyncioTestCase):
         await bridge.wait_for_batch_submission(prepared["id"])
         response = bridge.public_batch(bridge.get_batch(prepared["id"]))
         self.assertEqual(response["status"], "processing")
+        self.assertEqual(response["brand"], "燕之坊")
+        self.assertEqual(response["talking_head_number"], 1)
+        self.assertEqual(response["generation_attempt"], 2)
+        self.assertEqual(
+            [item["job"]["segment_number"] for item in response["items"]], [1, 2]
+        )
         self.assertEqual([item["job"]["remote_task_id"] for item in response["items"]], ["batch-remote-1", "batch-remote-2"])
         self.assertEqual([item["count"] for item in response["items"]], [1, 1])
         call = runner.calls[0]
         self.assertIn("generate-video-batch", call)
+        self.assertIn("--preview-out", call)
+        self.assertEqual(
+            call[call.index("--wait-seconds") + 1],
+            str(self.settings.batch_identity_timeout_seconds),
+        )
+        preview = self.settings.output_root / "previews" / f"batch-{prepared['id']}-before-submit.png"
+        self.assertEqual(call[call.index("--preview-out") + 1], str(preview))
         self.assertEqual(call.count("--asset"), 0)
         self.assertTrue(Path(call[call.index("--batch-file") + 1]).suffix == ".json")
         self.assertFalse(Path(call[call.index("--batch-file") + 1]).exists())
+        self.assertEqual(
+            [item["task_title"] for item in runner.plan],
+            [
+                "燕之坊_李诞_口播1_1_2_4s",
+                "燕之坊_李诞_口播1_2_2_5s",
+            ],
+        )
         bridge.store.close()
+
+    async def test_staged_batch_submits_on_same_preview_session_without_legacy_cli(self):
+        runner = BatchRunner()
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, runner)
+        preview = FakePreviewSession(self.settings)
+        bridge._preview_session = preview
+        prepared, _ = await bridge.prepare_video_batch(
+            mindsync_bridge.VideoBatchPrepareRequest(
+                ip_role="李诞",
+                asset_strategy="none",
+                items=[{"prompt": "第一段", "duration_seconds": 5}],
+            ),
+            "same-page-submit",
+        )
+
+        staged = await bridge.stage_video_batch(prepared["id"], allow_upload=True)
+        self.assertEqual(staged["status"], "ready_for_review")
+        self.assertEqual(bridge.health()["staged_batch_id"], prepared["id"])
+        accepted = await bridge.submit_video_batch(prepared["id"], confirm=True)
+        self.assertEqual(accepted["status"], "submitting")
+        await bridge.wait_for_batch_submission(prepared["id"])
+
+        response = bridge.public_batch(bridge.get_batch(prepared["id"]))
+        self.assertEqual(response["status"], "processing")
+        self.assertEqual(response["items"][0]["job"]["remote_task_id"], "preview-remote-1")
+        self.assertEqual(preview.submit_calls, 1)
+        self.assertEqual(runner.calls, [])
+        self.assertIsNone(bridge.health()["staged_batch_id"])
+        await preview.close()
+        bridge.store.close()
+
+    async def test_cancel_staged_batch_releases_account_but_keeps_browser_warm(self):
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, BatchRunner())
+        preview = FakePreviewSession(self.settings)
+        bridge._preview_session = preview
+        prepared, _ = await bridge.prepare_video_batch(
+            mindsync_bridge.VideoBatchPrepareRequest(
+                ip_role="李诞",
+                asset_strategy="none",
+                items=[{"prompt": "第一段", "duration_seconds": 5}],
+            ),
+            "cancel-stage",
+        )
+        await bridge.stage_video_batch(prepared["id"], allow_upload=True)
+
+        cancelled = await bridge.cancel_video_batch_stage(prepared["id"])
+
+        self.assertTrue(cancelled["stage_cancelled"])
+        self.assertIsNone(cancelled["preview"])
+        self.assertTrue(preview.browser_running)
+        self.assertTrue(bridge._preview_released.is_set())
+        self.assertEqual(preview.expire_calls, 1)
+        await preview.close()
+        bridge.store.close()
+
+    async def test_worker_dispatches_waiting_jobs_without_serial_sleep_blocking(self):
+        bridge = mindsync_bridge.MindSyncBridge(self.settings, ScriptedRunner())
+        started: set[str] = set()
+        release = asyncio.Event()
+
+        async def held_process(job_id):
+            started.add(job_id)
+            await release.wait()
+
+        bridge.process_job = held_process
+        await bridge.start()
+        first, _ = await bridge.submit(image_request(), "parallel-wait-one")
+        second, _ = await bridge.submit(
+            image_request(prompt="第二个任务"), "parallel-wait-two"
+        )
+        await asyncio.wait_for(bridge._queue.join(), timeout=1)
+        for _ in range(20):
+            if len(started) == 2:
+                break
+            await asyncio.sleep(0)
+        self.assertEqual(started, {first["id"], second["id"]})
+        self.assertEqual(len(bridge._job_tasks), 2)
+        release.set()
+        await bridge.stop()
 
     async def test_concurrent_batch_submit_claims_only_one_paid_submission(self):
         runner = BatchRunner(
@@ -712,8 +1061,10 @@ class BridgeApiTests(unittest.TestCase):
             self.assertEqual(health_payload["bridge_version"], mindsync_bridge.BRIDGE_VERSION)
             self.assertEqual(health_payload["cli_version"], mindsync_bridge.mindsync_cli.__version__)
             self.assertFalse(health_payload["headless"])
-            self.assertEqual(health_payload["poll_initial_seconds"], 3.0)
+            self.assertEqual(health_payload["poll_initial_seconds"], 2.0)
             self.assertEqual(health_payload["poll_max_seconds"], 0.001)
+            self.assertEqual(health_payload["batch_identity_timeout_seconds"], 15)
+            self.assertEqual(health_payload["compile_concurrency"], 4)
 
             missing_key = client.post(
                 "/v1/jobs", json={"kind": "video", "prompt": "测试", "confirm": True}
@@ -805,3 +1156,46 @@ class BridgeApiTests(unittest.TestCase):
             status_response = client.get(f"/v1/batches/{batch_id}")
             self.assertEqual(status_response.status_code, 200)
             self.assertEqual(len(status_response.json()["items"]), 2)
+
+    def test_batch_stage_preview_and_cancel_api(self):
+        app = mindsync_bridge.create_app(
+            make_settings(self.root), runner=BatchRunner(), start_worker=False
+        )
+        fake = FakePreviewSession(app.state.bridge.settings)
+        app.state.bridge._preview_session = fake
+        with TestClient(app) as client:
+            review = client.post(
+                "/v1/batches/prepare",
+                headers={"Idempotency-Key": "batch-stage-api"},
+                json={
+                    "ip_role": "李诞",
+                    "asset_strategy": "none",
+                    "items": [{"prompt": "第一段", "duration_seconds": 5}],
+                },
+            )
+            batch_id = review.json()["id"]
+            denied = client.post(
+                f"/v1/batches/{batch_id}/stage", json={"allow_upload": False}
+            )
+            self.assertEqual(denied.status_code, 409)
+
+            staged = client.post(
+                f"/v1/batches/{batch_id}/stage", json={"allow_upload": True}
+            )
+            self.assertEqual(staged.status_code, 200)
+            payload = staged.json()
+            self.assertTrue(payload["staged"])
+            self.assertEqual(payload["status"], "review_required")
+            self.assertEqual(payload["preview"]["status"], "ready_for_review")
+            self.assertEqual(
+                payload["preview_url"], f"/v1/batches/{batch_id}/preview"
+            )
+            image = client.get(payload["preview_url"])
+            self.assertEqual(image.status_code, 200)
+            self.assertEqual(image.content, PNG_HEADER)
+
+            cancelled = client.delete(f"/v1/batches/{batch_id}/stage")
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertTrue(cancelled.json()["stage_cancelled"])
+            self.assertIsNone(cancelled.json()["preview"])
+            self.assertTrue(fake.browser_running)

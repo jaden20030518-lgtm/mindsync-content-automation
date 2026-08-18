@@ -9,6 +9,7 @@ never accepts a password as a command-line argument.
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import fcntl
 import hashlib
@@ -17,8 +18,9 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlsplit
@@ -27,7 +29,7 @@ from uuid import uuid4
 import mindsync_asset_matcher
 
 
-__version__ = "0.9.0"
+__version__ = "0.12.0"
 
 SITE_URL = "https://agent.mindsync.com.cn/"
 VIDEO_URL = "https://agent.mindsync.com.cn/ai-creation/video-generation-2"
@@ -40,6 +42,7 @@ PROMPT_SELECTOR = (
     'textarea[placeholder*="请描述"]:visible, '
     '[contenteditable="true"][data-placeholder*="结合参考"]:visible'
 )
+REFERENCE_TOKEN_PATTERN = re.compile(r"@((?:图片|视频|音频)\d+)")
 SEND_SELECTOR = 'button[data-track-id="ai-creation.seedance.submit"]'
 IMAGE_PROMPT_SELECTOR = 'textarea[placeholder="写下画面主体、商品卖点、构图、光线与风格。"]'
 IMAGE_SEND_SELECTOR = 'button[data-track-id="ai-creation.image2.generate"]'
@@ -47,7 +50,11 @@ IMAGE_RESULT_BUTTON_SELECTOR = 'button[aria-label*="张图片详情"]'
 DOWNLOAD_ALL_SELECTOR = 'button[title="下载当前任务全部结果"]'
 SUBTITLE_UPLOAD_SELECTOR = 'input[type="file"][accept*="video/mp4"]'
 SUBTITLE_DOWNLOAD_SELECTOR = 'button:has-text("下载视频")'
-AUTHENTICATED_SELECTOR = 'button[title="点击查看账单"]'
+AUTHENTICATED_SELECTOR = (
+    'button[title="查看余额账单"], '
+    'button[title="点击查看账单"], '
+    'button[aria-label="账号信息"]'
+)
 AUTH_STATE_FILENAME = "auth-state.json"
 PROFILE_LOCK_FILENAME = "automation.lock"
 LOGIN_ERROR_TEXT = "用户名/手机号或密码错误"
@@ -65,7 +72,10 @@ DEFAULT_IMAGE_COUNT = 1
 DEFAULT_TIMEOUT_MS = 20000
 DEFAULT_PROFILE_TEXT = "~/.mindsync-profile"
 LEGACY_DEFAULT_PROFILE_TEXT = ".mindsync-profile"
+BROWSER_CHANNEL_ENV = "MINDSYNC_BROWSER_CHANNEL"
+MACOS_CHROME_APP = Path("/Applications/Google Chrome.app")
 READY_TIMEOUT_SECONDS = 45
+ASSET_READY_TIMEOUT_SECONDS = 60
 HISTORY_READY_TIMEOUT_SECONDS = 12
 DEFAULT_PROFILE_LOCK_TIMEOUT_SECONDS = 60.0
 DEFAULT_PERSON_ASSET_LIMIT = 50
@@ -73,6 +83,7 @@ MAX_PERSON_ASSET_LIMIT = 200
 DEFAULT_BENCHMARK_LIMIT = 5
 MAX_BENCHMARK_LIMIT = 20
 IMAGE_DOWNLOAD_EVENT_TIMEOUT_MS = 5000
+RESULT_POLL_INTERVAL_MS = 250
 SLOW_DOWNLOAD_SECONDS = 10.0
 MAX_SUBTITLE_VIDEO_BYTES = 500 * 1024 * 1024
 MAX_SUBTITLE_VIDEO_SECONDS = 30.0
@@ -330,6 +341,18 @@ def import_playwright():
     return sync_playwright, PlaywrightTimeoutError
 
 
+def preferred_browser_channel() -> str | None:
+    """Prefer a full system browser for media codecs; allow a bundled fallback."""
+    configured = os.environ.get(BROWSER_CHANNEL_ENV, "").strip()
+    if configured.lower() in {"bundled", "chromium"}:
+        return None
+    if configured:
+        return configured
+    if sys.platform == "darwin" and MACOS_CHROME_APP.is_dir():
+        return "chrome"
+    return None
+
+
 @contextmanager
 def browser_session(profile: Path, *, headless: bool, timeout_ms: int) -> Iterator[Any]:
     sync_playwright, _ = import_playwright()
@@ -337,8 +360,12 @@ def browser_session(profile: Path, *, headless: bool, timeout_ms: int) -> Iterat
     with profile_lock(profile):
         browser_state, session_storage = load_auth_state(profile)
         with sync_playwright() as playwright:
+            launch_options: dict[str, Any] = {"headless": headless}
+            channel = preferred_browser_channel()
+            if channel:
+                launch_options["channel"] = channel
             try:
-                browser = playwright.chromium.launch(headless=headless)
+                browser = playwright.chromium.launch(**launch_options)
             except Exception as exc:
                 message = str(exc)
                 if "Executable doesn't exist" in message or "playwright install" in message:
@@ -416,6 +443,27 @@ def unique_visible(locator: Any, error_message: str) -> Any:
     if len(matches) != 1:
         raise CliError("PAGE_DRIFT", error_message, EXIT_PAGE)
     return matches[0]
+
+
+def aria_button(page: Any, label: str) -> Any:
+    return page.locator(f'button[aria-label="{label}"]')
+
+
+def wait_for_unique_visible(
+    page: Any,
+    locator: Any,
+    error_message: str,
+    timeout_seconds: float = READY_TIMEOUT_SECONDS,
+) -> Any:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        matches = visible_items(locator)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise CliError("PAGE_DRIFT", error_message, EXIT_PAGE)
+        page.wait_for_timeout(100)
+    raise CliError("PAGE_DRIFT", error_message, EXIT_PAGE)
 
 
 def has_login_surface(page: Any) -> bool:
@@ -497,6 +545,35 @@ def goto_video_page(page: Any) -> None:
         prompt_selector=PROMPT_SELECTOR,
         send_selector=SEND_SELECTOR,
     )
+    wait_for_video_controls(page)
+
+
+def wait_for_video_controls(
+    page: Any, timeout_seconds: int = READY_TIMEOUT_SECONDS
+) -> None:
+    labels = (
+        "模型选择",
+        "参考模式选择",
+        "设置视频时长",
+        "打开更多参数设置",
+        "插入素材引用",
+    )
+    deadline = time.monotonic() + max(1, timeout_seconds)
+    while time.monotonic() < deadline:
+        if has_login_surface(page) or not is_authenticated(page):
+            raise CliError("AUTH_REQUIRED", "等待视频控件时登录状态已失效。", EXIT_AUTH)
+        if not same_origin_path(page.url, VIDEO_URL):
+            raise CliError("PAGE_DRIFT", "等待视频控件时离开了视频生成页面。", EXIT_PAGE)
+        counts = [
+            len(visible_items(aria_button(page, label)))
+            for label in labels
+        ]
+        if all(count == 1 for count in counts):
+            return
+        if any(count > 1 for count in counts):
+            raise CliError("PAGE_DRIFT", "新版视频页面存在重复控制项。", EXIT_PAGE)
+        page.wait_for_timeout(100)
+    raise CliError("PAGE_NOT_READY", "新版视频参数控件未在限定时间内就绪。", EXIT_PAGE)
 
 
 def goto_image_page(page: Any) -> None:
@@ -617,7 +694,7 @@ def choice_from_text(value: str | None, options: tuple[str, ...]) -> str | None:
 
 def button_text_any(page: Any, labels: tuple[str, ...]) -> str | None:
     for label in labels:
-        locator = page.get_by_role("button", name=label, exact=True)
+        locator = aria_button(page, label)
         matches = visible_items(locator)
         if len(matches) == 1:
             return normalized_text(matches[0].inner_text())
@@ -632,6 +709,265 @@ def upload_input(page: Any) -> Any:
     if locator.count() == 0:
         raise CliError("PAGE_DRIFT", "找不到素材上传控件。", EXIT_PAGE)
     return locator.first
+
+
+def expected_asset_labels(assets: list[Path]) -> list[str]:
+    """Map local media order to the labels MindSync assigns in its @ menu."""
+    counters = {"图片": 0, "视频": 0, "音频": 0}
+    labels: list[str] = []
+    for asset in assets:
+        suffix = asset.suffix.lower()
+        if suffix in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tiff", ".tif", ".gif", ".heic", ".heif"}:
+            kind = "图片"
+        elif suffix in {".mp4", ".mov"}:
+            kind = "视频"
+        elif suffix in {".mp3", ".wav"}:
+            kind = "音频"
+        else:
+            raise CliError("ASSET_TYPE_UNSUPPORTED", f"MindSync 不支持该素材格式：{asset.name}", EXIT_USAGE)
+        counters[kind] += 1
+        labels.append(f"{kind}{counters[kind]}")
+    return labels
+
+
+def restore_prompt_text(page: Any, prompt: str) -> None:
+    """Restore the exact reviewed prompt after inspecting the reference menu."""
+    editor = page.locator(PROMPT_SELECTOR)
+    if editor.count() != 1:
+        raise CliError("PAGE_DRIFT", "找不到唯一的创意输入区。", EXIT_PAGE)
+    editor.fill(prompt)
+
+
+def prompt_reference_labels(prompt: str) -> list[str]:
+    return [match.group(1) for match in REFERENCE_TOKEN_PATTERN.finditer(prompt)]
+
+
+def bound_prompt_reference_labels(editor: Any) -> list[str]:
+    references = editor.locator('span[data-label][contenteditable="false"]')
+    return [
+        str(references.nth(index).get_attribute("data-label") or "")
+        for index in range(references.count())
+    ]
+
+
+def browser_prompt_canonical(text: str) -> str:
+    """Mirror only the lossless whitespace normalisation of contenteditable."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"[ \t]+(?=\n|$)", "", normalized)
+
+
+def fill_prompt_with_bound_references(
+    page: Any, prompt: str, available_labels: list[str]
+) -> list[str]:
+    """Type the prompt only after uploads so MindSync auto-binds every @ reference."""
+    editor = page.locator(PROMPT_SELECTOR)
+    if editor.count() != 1:
+        raise CliError("PAGE_DRIFT", "找不到唯一的创意输入区。", EXIT_PAGE)
+    references = prompt_reference_labels(prompt)
+    missing = sorted(set(references) - set(available_labels))
+    if missing:
+        raise CliError(
+            "REFERENCE_ASSET_MISSING",
+            f"提示词引用了未上传的素材：{', '.join(missing)}；没有提交生成任务。",
+            EXIT_PAGE,
+            details={"missing": missing, "submitted": False},
+        )
+    editor.fill("")
+    editor.click()
+    page.context.grant_permissions(
+        ["clipboard-read", "clipboard-write"],
+        origin="https://agent.mindsync.com.cn",
+    )
+    page.evaluate("text => navigator.clipboard.writeText(text)", prompt)
+    page.keyboard.press("Meta+V" if sys.platform == "darwin" else "Control+V")
+    page.wait_for_timeout(500)
+    blur_prompt_editor(page)
+    page.wait_for_timeout(150)
+    verified_prompt_text(page, prompt)
+    return references
+
+
+def verified_prompt_text(page: Any, prompt: str) -> None:
+    """Fail closed unless reviewed text and every blue reference node are exact."""
+    editor = page.locator(PROMPT_SELECTOR)
+    if editor.count() != 1:
+        raise CliError("PAGE_DRIFT", "找不到唯一的创意输入区。", EXIT_PAGE)
+    try:
+        actual = editor.input_value()
+    except Exception:
+        actual = editor.inner_text()
+    if browser_prompt_canonical(actual) != browser_prompt_canonical(prompt):
+        difference = next(
+            (
+                index
+                for index, (expected_character, actual_character) in enumerate(
+                    zip(prompt, actual)
+                )
+                if expected_character != actual_character
+            ),
+            min(len(prompt), len(actual)),
+        )
+        raise CliError(
+            "PROMPT_CHANGED_BEFORE_SUBMIT",
+            "页面提示词与审核文本不一致，因此没有提交生成任务。",
+            EXIT_PAGE,
+            details={
+                "submitted": False,
+                "expected_length": len(prompt),
+                "actual_length": len(actual),
+                "first_difference": difference,
+                "expected_sha256_prefix": prompt_hash(prompt),
+                "actual_sha256_prefix": prompt_hash(actual),
+                "expected_context": repr(prompt[max(0, difference - 12) : difference + 12]),
+                "actual_context": repr(actual[max(0, difference - 12) : difference + 12]),
+            },
+        )
+    expected_references = prompt_reference_labels(prompt)
+    actual_references = bound_prompt_reference_labels(editor)
+    if actual_references != expected_references:
+        raise CliError(
+            "REFERENCE_BINDING_MISSING",
+            "提示词中的素材编号不是完整的蓝色引用节点，因此没有提交生成任务。",
+            EXIT_PAGE,
+            details={
+                "expected": expected_references,
+                "observed": actual_references,
+                "submitted": False,
+            },
+        )
+
+
+def set_prompt_visual_text(page: Any, prompt: str) -> None:
+    """Repair screenshot text without changing the editor's application state."""
+    editor = page.locator(PROMPT_SELECTOR)
+    if editor.count() != 1:
+        raise CliError("PAGE_DRIFT", "找不到唯一的创意输入区。", EXIT_PAGE)
+    editor.evaluate("(element, value) => { element.innerText = value; }", prompt)
+    if editor.inner_text() != prompt:
+        raise CliError(
+            "PROMPT_CHANGED_BEFORE_SUBMIT",
+            "审核截图中的提示词与待提交文本不一致。",
+            EXIT_PAGE,
+            details={"submitted": False},
+        )
+
+
+def blur_prompt_editor(page: Any) -> None:
+    """Prevent the reference-menu button from inserting a literal @ token."""
+    try:
+        page.evaluate("document.activeElement && document.activeElement.blur()")
+    except Exception:
+        pass
+
+
+def visible_asset_labels(
+    page: Any, expected: list[str], *, prompt: str | None = None
+) -> set[str]:
+    """Read the website's actual accepted references from the @ asset menu."""
+    buttons = visible_items(aria_button(page, "插入素材引用"))
+    if not buttons:
+        return set()
+    if len(buttons) > 1:
+        raise CliError("PAGE_DRIFT", "找不到唯一的素材引用菜单。", EXIT_PAGE)
+    blur_prompt_editor(page)
+    buttons[0].click()
+    page.wait_for_timeout(150)
+    try:
+        return {
+            label
+            for label in expected
+            if visible_items(page.get_by_text(label, exact=True))
+        }
+    finally:
+        page.keyboard.press("Escape")
+        if prompt is not None:
+            restore_prompt_text(page, prompt)
+
+
+def open_verified_asset_menu(
+    page: Any, expected: list[str], *, prompt: str | None = None
+) -> None:
+    """Leave the verified @ menu open so a pre-submit screenshot proves the references."""
+    if not expected:
+        return
+    buttons = visible_items(aria_button(page, "插入素材引用"))
+    if len(buttons) != 1:
+        raise CliError("PAGE_DRIFT", "截图前找不到唯一的素材引用菜单。", EXIT_PAGE)
+    blur_prompt_editor(page)
+    buttons[0].click()
+    page.wait_for_timeout(150)
+    observed = {
+        label
+        for label in expected
+        if visible_items(page.get_by_text(label, exact=True))
+    }
+    if observed != set(expected):
+        page.keyboard.press("Escape")
+        if prompt is not None:
+            restore_prompt_text(page, prompt)
+        missing = [label for label in expected if label not in observed]
+        raise CliError(
+            "ASSET_UPLOAD_INCOMPLETE",
+            f"截图前参考素材校验失败，缺少：{', '.join(missing)}；没有提交生成任务。",
+            EXIT_PAGE,
+            details={"expected": expected, "observed": sorted(observed), "submitted": False},
+        )
+    if prompt is not None:
+        verified_prompt_text(page, prompt)
+
+
+def wait_for_uploaded_assets(
+    page: Any, assets: list[Path], *, prompt: str | None = None
+) -> list[str]:
+    """Fail closed unless every uploaded file is visible as a numbered reference."""
+    expected = expected_asset_labels(assets)
+    if not expected:
+        return []
+    deadline = time.monotonic() + ASSET_READY_TIMEOUT_SECONDS
+    observed: set[str] = set()
+    while time.monotonic() < deadline:
+        observed = visible_asset_labels(page, expected, prompt=prompt)
+        if observed == set(expected):
+            return expected
+        page.wait_for_timeout(500)
+    missing = [label for label in expected if label not in observed]
+    raise CliError(
+        "ASSET_UPLOAD_INCOMPLETE",
+        f"网页未确认全部参考素材，缺少：{', '.join(missing)}；没有提交生成任务。",
+        EXIT_PAGE,
+        details={"expected": expected, "observed": sorted(observed), "submitted": False},
+    )
+
+
+@contextmanager
+def compatible_upload_path(asset: Path) -> Iterator[Path]:
+    """Expose mislabeled QuickTime files as .mov without copying or transcoding."""
+    if asset.suffix.lower() != ".mp4":
+        yield asset
+        return
+    try:
+        with asset.open("rb") as stream:
+            header = stream.read(12)
+    except OSError:
+        yield asset
+        return
+    if len(header) < 12 or header[4:8] != b"ftyp" or header[8:12] != b"qt  ":
+        yield asset
+        return
+    with tempfile.TemporaryDirectory(prefix=".mindsync-upload-", dir=asset.parent) as temporary:
+        alias = Path(temporary) / f"{asset.stem}.mov"
+        os.link(asset, alias)
+        yield alias
+
+
+def upload_assets_concurrently(page: Any, assets: list[Path]) -> list[str]:
+    """Dispatch all references together, then fail closed on the numbered labels."""
+    with ExitStack() as stack:
+        upload_paths = [
+            stack.enter_context(compatible_upload_path(asset)) for asset in assets
+        ]
+        upload_input(page).set_input_files([str(path) for path in upload_paths])
+        return wait_for_uploaded_assets(page, assets)
 
 
 def slider_value(slider: Any) -> int | None:
@@ -756,6 +1092,18 @@ def set_custom_duration_slider(page: Any, value: int) -> bool:
     raise CliError("SETTINGS_MISMATCH", f"视频时长未设置为请求值：{value}", EXIT_PAGE)
 
 
+def custom_duration_slider_ready(page: Any) -> bool:
+    containers = visible_items(page.locator(".video-generation2-duration-slider"))
+    if len(containers) > 1:
+        raise CliError("PAGE_DRIFT", "页面存在多个视频时长控件。", EXIT_PAGE)
+    if not containers:
+        return False
+    rails = visible_items(containers[0].locator(".t-slider__rail"))
+    if len(rails) > 1:
+        raise CliError("PAGE_DRIFT", "页面存在多个自定义视频时长滑轨。", EXIT_PAGE)
+    return len(rails) == 1
+
+
 def set_numeric_slider(
     page: Any,
     *,
@@ -769,7 +1117,7 @@ def set_numeric_slider(
         return
     opener: Any | None = None
     for label in button_labels:
-        locator = page.get_by_role("button", name=label, exact=True)
+        locator = aria_button(page, label)
         matches = visible_items(locator)
         if len(matches) > 1:
             raise CliError("PAGE_DRIFT", f"找不到唯一的{label}控件。", EXIT_PAGE)
@@ -779,19 +1127,25 @@ def set_numeric_slider(
     if opener is not None:
         opener.click()
     elif open_advanced:
-        menu = page.get_by_role("button", name="打开更多参数设置", exact=True)
+        menu = aria_button(page, "打开更多参数设置")
         unique_visible(menu, "找不到唯一的高级参数控件。").click()
     else:
         raise CliError("PAGE_DRIFT", "找不到数字设置控件。", EXIT_PAGE)
     deadline = time.monotonic() + 5
     slider: Any | None = None
+    is_duration = any(
+        pattern in {"视频时长", "时长"} for pattern in slider_patterns
+    )
     while time.monotonic() < deadline:
         slider = unique_slider(page, slider_patterns, required=False)
         if slider is not None:
             break
+        if is_duration and custom_duration_slider_ready(page):
+            if set_custom_duration_slider(page, value):
+                return
         page.wait_for_timeout(100)
     if slider is None:
-        if any(pattern in {"视频时长", "时长"} for pattern in slider_patterns):
+        if is_duration:
             if set_custom_duration_slider(page, value):
                 return
         raise CliError("PAGE_DRIFT", "数字设置面板没有出现滑块。", EXIT_PAGE)
@@ -800,7 +1154,7 @@ def set_numeric_slider(
 
 def current_settings(page: Any) -> dict[str, Any]:
     def button_text(label: str) -> str | None:
-        locator = page.get_by_role("button", name=label, exact=True)
+        locator = aria_button(page, label)
         matches = visible_items(locator)
         if len(matches) != 1:
             return None
@@ -912,8 +1266,10 @@ def command_doctor_image(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def set_advanced_option(page: Any, option: str) -> None:
-    menu = page.get_by_role("button", name="打开更多参数设置", exact=True)
-    menu_button = unique_visible(menu, "找不到唯一的高级参数控件。")
+    menu = aria_button(page, "打开更多参数设置")
+    menu_button = wait_for_unique_visible(
+        page, menu, "找不到唯一的高级参数控件。"
+    )
     if choice_from_text(menu_button.inner_text(), (option,)) == option:
         return
     menu_button.click()
@@ -925,8 +1281,10 @@ def set_advanced_option(page: Any, option: str) -> None:
 
 
 def set_menu_option(page: Any, menu_label: str, option: str) -> None:
-    menu = page.get_by_role("button", name=menu_label, exact=True)
-    menu_button = unique_visible(menu, f"找不到唯一的{menu_label}控件。")
+    menu = aria_button(page, menu_label)
+    menu_button = wait_for_unique_visible(
+        page, menu, f"找不到唯一的{menu_label}控件。"
+    )
     confirmation_text = model_display_name(option) if menu_label == "模型选择" else option
     if choice_from_text(menu_button.inner_text(), (confirmation_text,)) == confirmation_text:
         return
@@ -989,8 +1347,13 @@ def clear_video_generation_draft(page: Any) -> None:
 
 
 def prepare_generation(page: Any, args: argparse.Namespace) -> dict[str, Any]:
+    started = time.perf_counter()
+    phase_started = started
     goto_video_page(page)
     clear_video_generation_draft(page)
+    timings_ms = {
+        "page_ready": round((time.perf_counter() - phase_started) * 1000, 1)
+    }
     ratio = getattr(args, "ratio", None) or DEFAULT_VIDEO_RATIO
     duration = getattr(args, "duration_seconds", None)
     if duration is None:
@@ -1007,19 +1370,36 @@ def prepare_generation(page: Any, args: argparse.Namespace) -> dict[str, Any]:
     if count not in VIDEO_COUNTS:
         raise CliError("OPTION_UNAVAILABLE", f"视频数量不可用：{count}", EXIT_USAGE)
 
+    phase_started = time.perf_counter()
     set_menu_option(page, "模型选择", args.model)
     set_menu_option(page, "参考模式选择", args.reference_mode)
+    timings_ms["model_and_reference"] = round(
+        (time.perf_counter() - phase_started) * 1000, 1
+    )
 
     prompt = args.prompt
     assets = validated_assets(args)
     editor = page.locator(PROMPT_SELECTOR)
     if editor.count() != 1:
         raise CliError("PAGE_DRIFT", "找不到唯一的创意输入区。", EXIT_PAGE)
-    editor.fill(prompt)
+    editor.fill("")
+    phase_started = time.perf_counter()
     if assets:
-        upload = upload_input(page)
-        upload.set_input_files([str(item) for item in assets])
+        accepted_asset_labels = upload_assets_concurrently(page, assets)
+    else:
+        accepted_asset_labels = []
+    timings_ms["asset_upload_and_ready"] = round(
+        (time.perf_counter() - phase_started) * 1000, 1
+    )
+    phase_started = time.perf_counter()
+    bound_reference_labels = fill_prompt_with_bound_references(
+        page, prompt, accepted_asset_labels
+    )
+    timings_ms["prompt_paste_and_bind"] = round(
+        (time.perf_counter() - phase_started) * 1000, 1
+    )
 
+    phase_started = time.perf_counter()
     set_advanced_option(page, ratio)
     set_advanced_option(page, args.resolution)
     if current_settings(page).get("duration_seconds") != duration:
@@ -1070,10 +1450,19 @@ def prepare_generation(page: Any, args: argparse.Namespace) -> dict[str, Any]:
     send = page.locator(SEND_SELECTOR)
     if send.count() != 1 or not any_visible(send) or not send.is_enabled():
         raise CliError("NOT_READY", "发送按钮未启用，请检查提示词和素材。", EXIT_USAGE)
+    timings_ms["parameters_and_final_check"] = round(
+        (time.perf_counter() - phase_started) * 1000, 1
+    )
+    timings_ms["prepare_total"] = round(
+        (time.perf_counter() - started) * 1000, 1
+    )
     return {
         "prompt_sha256_prefix": prompt_hash(prompt),
         "asset_count": len(assets),
+        "asset_labels": accepted_asset_labels,
+        "bound_reference_labels": bound_reference_labels,
         "settings": settings,
+        "timings_ms": timings_ms,
         "submission_required": True,
     }
 
@@ -1098,7 +1487,10 @@ def prepare_following_video_generation(page: Any, args: argparse.Namespace) -> d
     editor = page.locator(PROMPT_SELECTOR)
     if editor.count() != 1:
         raise CliError("PAGE_DRIFT", "找不到唯一的创意输入区。", EXIT_PAGE)
-    editor.fill(args.prompt)
+    available_labels = list(getattr(args, "reference_labels", []) or [])
+    bound_reference_labels = fill_prompt_with_bound_references(
+        page, args.prompt, available_labels
+    )
 
     if current_settings(page).get("duration_seconds") != duration:
         set_numeric_slider(
@@ -1152,6 +1544,8 @@ def prepare_following_video_generation(page: Any, args: argparse.Namespace) -> d
     return {
         "prompt_sha256_prefix": prompt_hash(args.prompt),
         "asset_count": 0,
+        "asset_labels": available_labels,
+        "bound_reference_labels": bound_reference_labels,
         "settings": settings,
         "submission_required": True,
     }
@@ -1291,11 +1685,15 @@ def record_fingerprint(text: str | None) -> str | None:
         "再做一条",
         "◷",
     }
-    stable_lines = [
-        normalized
-        for raw_line in text.splitlines()
-        if (normalized := normalized_text(raw_line)) and normalized not in transient
-    ]
+    status_line = re.compile(
+        r"^(?:排队中|提交中|处理中|生成中|下载中|已完成|失败|已取消|取消)(?:\s+\d+/\d+)?$"
+    )
+    stable_lines = []
+    for raw_line in text.splitlines():
+        normalized = normalized_text(raw_line)
+        if not normalized or normalized in transient or status_line.fullmatch(normalized):
+            continue
+        stable_lines.append(normalized)
     stable_text = "\n".join(stable_lines)
     return prompt_hash(stable_text) if stable_text else None
 
@@ -1319,6 +1717,220 @@ def article_records(page: Any, *, image: bool = False) -> list[dict[str, Any]]:
             }
         )
     return records
+
+
+def _task_record_by_identity(
+    page: Any,
+    *,
+    task_id: str | None = None,
+    result_fingerprint: str | None = None,
+) -> dict[str, Any] | None:
+    records = article_records(page, image=False)
+    if task_id:
+        return next(
+            (record for record in records if record.get("task_id") == task_id),
+            None,
+        )
+    if result_fingerprint:
+        matches = [
+            record
+            for record in records
+            if record.get("fingerprint") == result_fingerprint
+        ]
+        return matches[0] if len(matches) == 1 else None
+    return None
+
+
+def _record_displays_title(record: dict[str, Any], title: str) -> bool:
+    text = normalized_text(str(record.get("text") or ""))
+    return text == title or text.startswith(f"{title} ")
+
+
+def rename_video_task(
+    page: Any,
+    *,
+    title: str,
+    task_id: str | None = None,
+    result_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Rename one video task through MindSync's native overflow menu.
+
+    A stable task ID is preferred.  The redesigned page may expose only the
+    twice-observed unique card fingerprint; in that case the same live article
+    locator is used to calculate the replacement fingerprint after renaming.
+    The fallback deliberately requires at least three card controls before
+    treating the rightmost control as the overflow button, avoiding an
+    accidental click on a lone download button after a page redesign.
+    """
+
+    desired = normalized_text(title)
+    if (
+        not desired
+        or len(desired) > 160
+        or any(ord(character) < 32 for character in desired)
+    ):
+        raise CliError("INVALID_TASK_TITLE", "网页任务名称必须为 1–160 个可见字符。", EXIT_USAGE)
+    if not task_id and not result_fingerprint:
+        raise CliError(
+            "STABLE_TASK_IDENTITY_REQUIRED",
+            "网页任务重命名需要稳定任务 ID 或唯一结果指纹。",
+            EXIT_PAGE,
+        )
+    record = _task_record_by_identity(
+        page,
+        task_id=task_id,
+        result_fingerprint=result_fingerprint,
+    )
+    if record is None:
+        raise CliError("TASK_NOT_FOUND", "无法找到需要重命名的网页任务。", EXIT_PAGE)
+    if _record_displays_title(record, desired):
+        return {
+            "status": "already_named",
+            "title": desired,
+            "result_fingerprint": record.get("fingerprint"),
+        }
+
+    article = record["article"]
+    explicit = []
+    for name in ("更多操作", "更多", "操作", "菜单"):
+        try:
+            explicit.extend(
+                visible_items(article.get_by_role("button", name=name, exact=True))
+            )
+        except (AttributeError, TypeError):
+            continue
+    if explicit:
+        menu_button = explicit[-1]
+    else:
+        controls = visible_items(article.locator('button, [role="button"]'))
+        labelled = []
+        for control in controls:
+            hint = normalized_text(
+                " ".join(
+                    str(control.get_attribute(attribute) or "")
+                    for attribute in ("aria-label", "title", "data-testid")
+                )
+            )
+            if re.search(r"更多|操作|菜单|more|overflow", hint, re.IGNORECASE):
+                labelled.append(control)
+        if labelled:
+            menu_button = labelled[-1]
+        elif len(controls) >= 3:
+            menu_button = controls[-1]
+        else:
+            raise CliError("PAGE_DRIFT", "找不到任务卡片右侧的原生更多操作按钮。", EXIT_PAGE)
+    menu_button.click()
+
+    rename_items: list[Any] = []
+    try:
+        rename_items.extend(
+            visible_items(page.get_by_role("menuitem", name="重命名", exact=True))
+        )
+    except (AttributeError, TypeError):
+        pass
+    if not rename_items:
+        try:
+            rename_items.extend(visible_items(page.get_by_text("重命名", exact=True)))
+        except (AttributeError, TypeError):
+            pass
+    if len(rename_items) != 1:
+        try:
+            page.keyboard.press("Escape")
+        except (AttributeError, TypeError):
+            pass
+        raise CliError("PAGE_DRIFT", "原生更多操作菜单中没有唯一的“重命名”。", EXIT_PAGE)
+    rename_items[0].click()
+
+    inputs = visible_items(article.locator("input"))
+    if not inputs:
+        for selector in (
+            'input[placeholder*="任务"]',
+            'input[placeholder*="名称"]',
+        ):
+            inputs = visible_items(page.locator(selector))
+            if inputs:
+                break
+    if len(inputs) != 1:
+        raise CliError("PAGE_DRIFT", "点击重命名后没有找到唯一的任务名称输入框。", EXIT_PAGE)
+    task_input = inputs[0]
+    task_input.fill(desired)
+
+    confirmations: list[Any] = []
+    for scope in (article, page):
+        for label in ("确认重命名", "确认"):
+            try:
+                confirmations.extend(
+                    visible_items(scope.get_by_role("button", name=label, exact=True))
+                )
+            except (AttributeError, TypeError):
+                continue
+        if confirmations:
+            break
+    if confirmations:
+        confirmations[0].click()
+    else:
+        task_input.press("Enter")
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            raw_text = article.inner_text()
+            live_record = {
+                "text": normalized_text(raw_text),
+                "fingerprint": record_fingerprint(raw_text),
+            }
+        except Exception:
+            live_record = None
+        if live_record is not None and _record_displays_title(live_record, desired):
+            return {
+                "status": "renamed",
+                "title": desired,
+                "result_fingerprint": live_record.get("fingerprint"),
+            }
+        if task_id:
+            latest = _task_record_by_identity(page, task_id=task_id)
+            if latest is not None and _record_displays_title(latest, desired):
+                return {
+                    "status": "renamed",
+                    "title": desired,
+                    "result_fingerprint": latest.get("fingerprint"),
+                }
+        page.wait_for_timeout(200)
+    raise CliError("TASK_RENAME_UNVERIFIED", "已执行网页重命名，但页面未显示新名称。", EXIT_PAGE)
+
+
+def try_rename_video_task(
+    page: Any,
+    *,
+    task_id: str | None,
+    result_fingerprint: str | None,
+    title: str | None,
+) -> dict[str, Any] | None:
+    """Best-effort post-submit rename that never obscures a paid submission."""
+
+    if not title:
+        return None
+    if not task_id and not result_fingerprint:
+        return {
+            "status": "skipped",
+            "title": normalized_text(title),
+            "code": "STABLE_TASK_IDENTITY_REQUIRED",
+        }
+    try:
+        return rename_video_task(
+            page,
+            task_id=task_id,
+            result_fingerprint=result_fingerprint,
+            title=title,
+        )
+    except CliError as exc:
+        log(f"网页任务重命名失败（任务仍已提交）：{exc.code} {exc}")
+        return {
+            "status": "failed",
+            "title": normalized_text(title),
+            "code": exc.code,
+            "message": str(exc),
+        }
 
 
 def snapshot_records(page: Any, *, image: bool = False) -> dict[str, Any]:
@@ -1368,7 +1980,13 @@ def record_status(record: dict[str, Any], *, image: bool) -> str:
     return "processing"
 
 
-def _status_for_page(page: Any, *, image: bool, task_id: str | None) -> dict[str, Any]:
+def _status_for_page(
+    page: Any,
+    *,
+    image: bool,
+    task_id: str | None,
+    result_fingerprint: str | None = None,
+) -> dict[str, Any]:
     records = article_records(page, image=image)
     if not records:
         raise CliError("NO_RESULT", "没有找到历史任务。", EXIT_DOWNLOAD)
@@ -1377,6 +1995,17 @@ def _status_for_page(page: Any, *, image: bool, task_id: str | None) -> dict[str
         selected = next((item for item in records if item["task_id"] == task_id), None)
         if selected is None:
             raise CliError("TASK_NOT_FOUND", "页面中没有找到指定任务。", EXIT_DOWNLOAD)
+    elif result_fingerprint:
+        matches = [
+            item for item in records if item["fingerprint"] == result_fingerprint
+        ]
+        if len(matches) != 1:
+            raise CliError(
+                "TASK_NOT_FOUND" if not matches else "PAGE_DRIFT",
+                "页面中没有找到唯一的指定结果指纹。",
+                EXIT_DOWNLOAD if not matches else EXIT_PAGE,
+            )
+        selected = matches[0]
     else:
         selected = records[0]
     observed_id = selected.get("task_id")
@@ -1384,9 +2013,40 @@ def _status_for_page(page: Any, *, image: bool, task_id: str | None) -> dict[str
         "status": record_status(selected, image=image),
         "task_id": observed_id,
         "result_fingerprint": selected.get("fingerprint"),
-        "identity_verified": bool(observed_id),
+        "identity_verified": bool(observed_id or result_fingerprint),
         "observed_count": len(records),
     }
+
+
+def _history_snapshot_for_page(page: Any, *, limit: int) -> dict[str, Any]:
+    records = article_records(page, image=False)[:limit]
+    return {
+        "status": "ready",
+        "observed_at": time.time(),
+        "observed_count": len(records),
+        "records": [
+            {
+                "task_id": record.get("task_id"),
+                "result_fingerprint": record.get("fingerprint"),
+                "status": record_status(record, image=False),
+                "text": str(record.get("text") or "")[:2_000],
+            }
+            for record in records
+        ],
+    }
+
+
+def command_history_snapshot(args: argparse.Namespace) -> dict[str, Any]:
+    """Read recent video task states without creating, downloading, or retrying work."""
+    with browser_session(
+        resolve_profile_path(args.profile),
+        headless=args.headless,
+        timeout_ms=args.timeout_ms,
+    ) as context:
+        page = first_page(context)
+        goto_video_page(page)
+        wait_for_history_hydration(page)
+        return _history_snapshot_for_page(page, limit=args.limit)
 
 
 def command_status_latest(args: argparse.Namespace) -> dict[str, Any]:
@@ -1394,7 +2054,12 @@ def command_status_latest(args: argparse.Namespace) -> dict[str, Any]:
         page = first_page(context)
         goto_video_page(page)
         wait_for_history_hydration(page)
-        return _status_for_page(page, image=False, task_id=getattr(args, "task_id", None))
+        return _status_for_page(
+            page,
+            image=False,
+            task_id=getattr(args, "task_id", None),
+            result_fingerprint=getattr(args, "result_fingerprint", None),
+        )
 
 
 def command_status_latest_image(args: argparse.Namespace) -> dict[str, Any]:
@@ -1758,11 +2423,13 @@ def wait_for_new_result(
     baseline: dict[str, Any],
     *,
     image: bool = False,
+    return_on_identity: bool = False,
 ) -> dict[str, Any]:
-    """Wait for a new ID or a stable card fingerprint observed after submission."""
+    """Wait for a submitted task identity, or for its terminal result."""
     deadline = time.monotonic() + max(1, timeout_seconds)
     target_id: str | None = None
     target_fingerprint: str | None = None
+    fingerprint_observations = 0
     baseline_fingerprints = baseline.get("fingerprints", set())
     expected_url = IMAGE_URL if image else VIDEO_URL
     while time.monotonic() < deadline:
@@ -1805,7 +2472,21 @@ def wait_for_new_result(
                     "task_id": target_id,
                     "result_fingerprint": target_fingerprint,
                 }
-        page.wait_for_timeout(1000)
+            if return_on_identity and target_id:
+                return {
+                    "status": "processing",
+                    "task_id": target_id,
+                    "result_fingerprint": target_fingerprint,
+                }
+            if return_on_identity and target_fingerprint:
+                fingerprint_observations += 1
+                if fingerprint_observations >= 2:
+                    return {
+                        "status": "processing",
+                        "task_id": None,
+                        "result_fingerprint": target_fingerprint,
+                    }
+        page.wait_for_timeout(RESULT_POLL_INTERVAL_MS)
     return {
         "status": "processing",
         "task_id": target_id,
@@ -1814,9 +2495,19 @@ def wait_for_new_result(
 
 
 def wait_for_latest_result(
-    page: Any, timeout_seconds: int, baseline: dict[str, Any]
+    page: Any,
+    timeout_seconds: int,
+    baseline: dict[str, Any],
+    *,
+    return_on_identity: bool = False,
 ) -> dict[str, Any]:
-    return wait_for_new_result(page, timeout_seconds, baseline, image=False)
+    return wait_for_new_result(
+        page,
+        timeout_seconds,
+        baseline,
+        image=False,
+        return_on_identity=return_on_identity,
+    )
 
 
 def wait_for_latest_image_result(
@@ -1826,11 +2517,14 @@ def wait_for_latest_image_result(
 
 
 def command_prepare(args: argparse.Namespace) -> dict[str, Any]:
+    command_started = time.perf_counter()
     validated_assets(args)
     with browser_session(Path(args.profile), headless=args.headless, timeout_ms=args.timeout_ms) as context:
         page = first_page(context)
         prepared = prepare_generation(page, args)
+        prepared_at = time.perf_counter()
         preview_path = None
+        screenshot_ms = 0.0
         if getattr(args, "preview_out", None):
             preview = Path(args.preview_out).expanduser().resolve()
             if preview.suffix.lower() != ".png":
@@ -1840,13 +2534,30 @@ def command_prepare(args: argparse.Namespace) -> dict[str, Any]:
                     EXIT_USAGE,
                 )
             preview.parent.mkdir(parents=True, exist_ok=True)
-            page.screenshot(path=str(preview), full_page=True)
+            screenshot_started = time.perf_counter()
+            capture_generation_panel(page, preview)
+            screenshot_ms = round(
+                (time.perf_counter() - screenshot_started) * 1000, 1
+            )
             preview_path = str(preview)
+        timings_ms = dict(prepared.get("timings_ms") or {})
+        timings_ms.update(
+            {
+                "browser_launch_and_prepare": round(
+                    (prepared_at - command_started) * 1000, 1
+                ),
+                "screenshot": screenshot_ms,
+                "command_total": round(
+                    (time.perf_counter() - command_started) * 1000, 1
+                ),
+            }
+        )
         return {
             "status": "prepared",
             "submitted": False,
             "preview_path": preview_path,
             **prepared,
+            "timings_ms": timings_ms,
         }
 
 
@@ -1862,6 +2573,7 @@ def command_generate(args: argparse.Namespace) -> dict[str, Any]:
     with browser_session(Path(args.profile), headless=args.headless, timeout_ms=args.timeout_ms) as context:
         page = first_page(context)
         prepared = prepare_generation(page, args)
+        verified_prompt_text(page, args.prompt)
         log(f"提交任务 {run_id}：{prepared['settings']}")
         wait_for_history_hydration(page)
         baseline = snapshot_records(page, image=False)
@@ -1875,7 +2587,12 @@ def command_generate(args: argparse.Namespace) -> dict[str, Any]:
                 details={"submitted": "unknown", "run_id": run_id, "retry_safe": False},
             ) from exc
         try:
-            result = wait_for_latest_result(page, args.wait_seconds, baseline)
+            result = wait_for_latest_result(
+                page,
+                args.wait_seconds,
+                baseline,
+                return_on_identity=getattr(args, "return_on_identity", False),
+            )
         except Exception as exc:
             raise CliError(
                 "SUBMITTED_STATUS_UNKNOWN",
@@ -1890,6 +2607,14 @@ def command_generate(args: argparse.Namespace) -> dict[str, Any]:
                 EXIT_GENERATION,
                 details={"submitted": True, "run_id": run_id, "retry_safe": False},
             )
+        task_rename = try_rename_video_task(
+            page,
+            task_id=result.get("task_id"),
+            result_fingerprint=result.get("result_fingerprint"),
+            title=getattr(args, "task_title", None),
+        )
+        if task_rename and task_rename.get("result_fingerprint"):
+            result["result_fingerprint"] = task_rename["result_fingerprint"]
         return {
             "status": result["status"],
             "run_id": run_id,
@@ -1897,6 +2622,7 @@ def command_generate(args: argparse.Namespace) -> dict[str, Any]:
             "task_id": result.get("task_id"),
             "result_fingerprint": result["result_fingerprint"],
             "settings": prepared["settings"],
+            "task_rename": task_rename,
         }
 
 
@@ -1908,6 +2634,9 @@ def _batch_item_args(args: argparse.Namespace, item: dict[str, Any], *, upload: 
         prompt=item["prompt"],
         asset=list(getattr(args, "asset", [])) if upload else [],
         allow_upload=upload,
+        reference_labels=expected_asset_labels(
+            [Path(value).expanduser() for value in getattr(args, "asset", [])]
+        ),
         ratio=args.ratio,
         model=args.model,
         reference_mode=args.reference_mode,
@@ -1920,6 +2649,7 @@ def _batch_item_args(args: argparse.Namespace, item: dict[str, Any], *, upload: 
 
 def _submit_prepared_video(page: Any, *, item: dict[str, Any], settings: dict[str, Any], wait_seconds: int) -> dict[str, Any]:
     run_id = f"msync-batch-{uuid4().hex}"
+    verified_prompt_text(page, item["prompt"])
     wait_for_history_hydration(page)
     baseline = snapshot_records(page, image=False)
     try:
@@ -1932,7 +2662,14 @@ def _submit_prepared_video(page: Any, *, item: dict[str, Any], settings: dict[st
             details={"submitted": "unknown", "run_id": run_id, "item_index": item["index"], "retry_safe": False},
         ) from exc
     try:
-        result = wait_for_latest_result(page, wait_seconds, baseline)
+        identity_started = time.monotonic()
+        result = wait_for_latest_result(
+            page,
+            wait_seconds,
+            baseline,
+            return_on_identity=True,
+        )
+        identity_wait_ms = round((time.monotonic() - identity_started) * 1000)
     except Exception as exc:
         raise CliError(
             "SUBMITTED_STATUS_UNKNOWN",
@@ -1956,6 +2693,14 @@ def _submit_prepared_video(page: Any, *, item: dict[str, Any], settings: dict[st
             EXIT_GENERATION,
             details={"submitted": True, "run_id": run_id, "item_index": item["index"], "retry_safe": False},
         )
+    task_rename = try_rename_video_task(
+        page,
+        task_id=task_id,
+        result_fingerprint=fingerprint,
+        title=item.get("task_title"),
+    )
+    if task_rename and task_rename.get("result_fingerprint"):
+        fingerprint = task_rename["result_fingerprint"]
     return {
         "index": item["index"],
         "name": item.get("name", ""),
@@ -1964,8 +2709,181 @@ def _submit_prepared_video(page: Any, *, item: dict[str, Any], settings: dict[st
         "run_id": run_id,
         "task_id": task_id,
         "result_fingerprint": fingerprint,
+        "identity_wait_ms": identity_wait_ms,
         "settings": settings,
+        "task_rename": task_rename,
     }
+
+
+def capture_generation_panel(page: Any, preview: Path) -> None:
+    """Capture only the active generation card instead of the full history page."""
+    editor = page.locator(PROMPT_SELECTOR)
+    send = page.locator(SEND_SELECTOR)
+    if editor.count() != 1 or send.count() != 1:
+        raise CliError(
+            "PAGE_DRIFT",
+            "无法定位唯一的生成面板用于审核截图。",
+            EXIT_PAGE,
+        )
+    editor_box = editor.bounding_box()
+    send_box = send.bounding_box()
+    if not editor_box or not send_box:
+        raise CliError(
+            "PREVIEW_CAPTURE_FAILED",
+            "生成面板不可见，无法保存审核截图。",
+            EXIT_PAGE,
+        )
+    # MindSync collapses uploaded references into an overlapping stack. Hover
+    # the website's explicit expansion target before every review capture, then
+    # prove each blue prompt reference has a visible titled card.
+    expected_cards = list(dict.fromkeys(bound_prompt_reference_labels(editor)))
+    reference_boxes: list[dict[str, float]] = []
+    if expected_cards:
+        stacks = visible_items(page.locator('[aria-label="展开已上传内容"]'))
+        if len(stacks) != 1:
+            raise CliError(
+                "PREVIEW_CAPTURE_FAILED",
+                "截图前找不到唯一的参考素材展开区域。",
+                EXIT_PAGE,
+            )
+        try:
+            stacks[0].hover(force=True)
+            page.wait_for_timeout(600)
+            editor_box = editor.bounding_box() or editor_box
+            send_box = send.bounding_box() or send_box
+            collapsed = visible_items(page.locator('[aria-label="收起"]'))
+            if len(collapsed) != 1:
+                raise CliError(
+                    "PREVIEW_CAPTURE_FAILED",
+                    "截图前参考素材区域没有进入展开状态。",
+                    EXIT_PAGE,
+                )
+            visible_asset_cards = visible_items(
+                page.locator('[title$="，可拖拽排序"]')
+            )
+            cards_by_label: dict[str, list[Any]] = {}
+            for card in visible_asset_cards:
+                title = str(card.get_attribute("title") or "")
+                label = title.removesuffix("，可拖拽排序")
+                cards_by_label.setdefault(label, []).append(card)
+            missing_cards: list[str] = []
+            card_counts: dict[str, int] = {}
+            for label in expected_cards:
+                cards = cards_by_label.get(label, [])
+                card_counts[label] = len(cards)
+                if not cards:
+                    missing_cards.append(label)
+                    continue
+                for card in cards:
+                    box = card.bounding_box()
+                    if box:
+                        reference_boxes.append(box)
+            if missing_cards:
+                raise CliError(
+                    "PREVIEW_CAPTURE_FAILED",
+                    "截图前参考素材未全部展开："
+                    + "、".join(missing_cards)
+                    + f"（可见卡片数：{card_counts}）",
+                    EXIT_PAGE,
+                )
+            ordered_boxes = sorted(reference_boxes, key=lambda box: box["x"])
+            if len(ordered_boxes) > 1 and any(
+                current["x"]
+                < previous["x"] + min(previous["width"], current["width"]) * 0.55
+                for previous, current in zip(ordered_boxes, ordered_boxes[1:])
+            ):
+                raise CliError(
+                    "PREVIEW_CAPTURE_FAILED",
+                    "截图前参考素材卡片仍然互相遮挡。",
+                    EXIT_PAGE,
+                )
+        except CliError:
+            raise
+        except Exception as exc:
+            raise CliError(
+                "PREVIEW_CAPTURE_FAILED",
+                "无法在截图前展开参考素材列表。",
+                EXIT_PAGE,
+            ) from exc
+    padding = 24
+    # The uploaded reference cards sit roughly one column to the left of the
+    # editor.  Keep that whole review column in frame, not only the blue @
+    # tokens inside the prompt.
+    reference_column_padding = 120
+    left = max(
+        0.0,
+        min(
+            editor_box["x"],
+            send_box["x"],
+            *(box["x"] for box in reference_boxes),
+        )
+        - reference_column_padding,
+    )
+    top_padding = 56 if reference_boxes else padding
+    top = max(
+        0.0,
+        min(
+            editor_box["y"],
+            send_box["y"],
+            *(box["y"] for box in reference_boxes),
+        )
+        - top_padding,
+    )
+    right = max(
+        editor_box["x"] + editor_box["width"],
+        send_box["x"] + send_box["width"],
+        *(box["x"] + box["width"] for box in reference_boxes),
+    ) + padding
+    bottom = max(
+        editor_box["y"] + editor_box["height"],
+        send_box["y"] + send_box["height"],
+        *(box["y"] + box["height"] for box in reference_boxes),
+    ) + padding
+    viewport = page.viewport_size or {}
+    if viewport.get("width"):
+        right = min(right, float(viewport["width"]))
+    if viewport.get("height"):
+        bottom = min(bottom, float(viewport["height"]))
+    clip = {
+        "x": left,
+        "y": top,
+        "width": max(1.0, right - left),
+        "height": max(1.0, bottom - top),
+    }
+    # Playwright's high-level screenshot waits for page-wide cosmetic
+    # transitions even though this validated panel is already stable.  The
+    # Chromium DevTools capture is immediate and uses the same explicit clip.
+    session = page.context.new_cdp_session(page)
+    try:
+        result = session.send(
+            "Page.captureScreenshot",
+            {
+                "format": "png",
+                "fromSurface": True,
+                "captureBeyondViewport": False,
+                # Two physical pixels per CSS pixel keeps thumbnails, file
+                # badges and prompt text readable in the approval view.
+                "clip": {**clip, "scale": 2},
+            },
+        )
+        preview.write_bytes(base64.b64decode(result["data"], validate=True))
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise CliError(
+            "PREVIEW_CAPTURE_FAILED",
+            "生成面板审核截图未成功保存。",
+            EXIT_PAGE,
+        ) from exc
+    finally:
+        try:
+            session.detach()
+        except Exception:
+            pass
+    if not preview.is_file() or preview.stat().st_size == 0:
+        raise CliError(
+            "PREVIEW_CAPTURE_FAILED",
+            "生成面板审核截图未成功保存。",
+            EXIT_PAGE,
+        )
 
 
 def command_generate_video_batch(args: argparse.Namespace) -> dict[str, Any]:
@@ -2002,10 +2920,31 @@ def command_generate_video_batch(args: argparse.Namespace) -> dict[str, Any]:
             )
         if type(count) is not int or count not in VIDEO_COUNTS:
             raise CliError("BATCH_FILE_INVALID", f"第 {index + 1} 条数量必须在 1 到 5 之间。", EXIT_USAGE)
-        items.append({"index": index, "name": str(raw.get("name") or ""), "prompt": prompt, "duration_seconds": duration, "count": count})
+        task_title = raw.get("task_title")
+        if task_title is not None and (
+            not isinstance(task_title, str)
+            or not task_title.strip()
+            or len(normalized_text(task_title)) > 160
+        ):
+            raise CliError(
+                "BATCH_FILE_INVALID",
+                f"第 {index + 1} 条 task_title 必须为 1–160 个字符。",
+                EXIT_USAGE,
+            )
+        items.append(
+            {
+                "index": index,
+                "name": str(raw.get("name") or ""),
+                "prompt": prompt,
+                "duration_seconds": duration,
+                "count": count,
+                "task_title": normalized_text(task_title) if task_title else None,
+            }
+        )
     validated_assets(args)
     submitted: list[dict[str, Any]] = []
     stopped: dict[str, Any] | None = None
+    preview_path: str | None = None
     try:
         with browser_session(Path(args.profile), headless=args.headless, timeout_ms=args.timeout_ms) as context:
             page = first_page(context)
@@ -2016,6 +2955,23 @@ def command_generate_video_batch(args: argparse.Namespace) -> dict[str, Any]:
                     if item["index"] == 0
                     else prepare_following_video_generation(page, item_args)
                 )
+                if item["index"] == 0 and getattr(args, "preview_out", None):
+                    preview = Path(args.preview_out).expanduser().resolve()
+                    if preview.suffix.lower() != ".png":
+                        raise CliError(
+                            "INVALID_PREVIEW_PATH",
+                            "批量提交前截图必须使用 .png 扩展名。",
+                            EXIT_USAGE,
+                        )
+                    preview.parent.mkdir(parents=True, exist_ok=True)
+                    capture_generation_panel(page, preview)
+                    if not preview.is_file() or preview.stat().st_size == 0:
+                        raise CliError(
+                            "PREVIEW_CAPTURE_FAILED",
+                            "批量任务提交前截图未成功保存，因此没有点击发送。",
+                            EXIT_PAGE,
+                        )
+                    preview_path = str(preview)
                 submitted.append(
                     _submit_prepared_video(
                         page,
@@ -2038,6 +2994,7 @@ def command_generate_video_batch(args: argparse.Namespace) -> dict[str, Any]:
         "submitted_count": len(submitted),
         "items": submitted,
         "stopped": stopped,
+        "preview_path": preview_path,
     }
 
 
@@ -2141,7 +3098,13 @@ def command_generate_image(args: argparse.Namespace) -> dict[str, Any]:
                 details={"submitted": "unknown", "run_id": run_id, "retry_safe": False},
             ) from exc
         try:
-            result = wait_for_latest_image_result(page, args.wait_seconds, baseline)
+            result = wait_for_new_result(
+                page,
+                args.wait_seconds,
+                baseline,
+                image=True,
+                return_on_identity=getattr(args, "return_on_identity", False),
+            )
         except Exception as exc:
             raise CliError(
                 "SUBMITTED_STATUS_UNKNOWN",
@@ -2200,7 +3163,13 @@ def safe_output_path(path: Path, force: bool) -> Path:
     return path
 
 
-def select_result_article(page: Any, *, image: bool, task_id: str | None) -> Any:
+def select_result_article(
+    page: Any,
+    *,
+    image: bool,
+    task_id: str | None,
+    result_fingerprint: str | None = None,
+) -> Any:
     records = article_records(page, image=image)
     if not records:
         raise CliError("NO_RESULT", "没有找到历史结果。", EXIT_DOWNLOAD)
@@ -2209,6 +3178,15 @@ def select_result_article(page: Any, *, image: bool, task_id: str | None) -> Any
         if selected is None:
             raise CliError("TASK_NOT_FOUND", "页面中没有找到指定任务。", EXIT_DOWNLOAD)
         return selected["article"]
+    if result_fingerprint:
+        matches = [
+            item for item in records if item["fingerprint"] == result_fingerprint
+        ]
+        if not matches:
+            raise CliError("TASK_NOT_FOUND", "页面中没有找到指定结果指纹。", EXIT_DOWNLOAD)
+        if len(matches) != 1:
+            raise CliError("PAGE_DRIFT", "指定结果指纹对应多个任务。", EXIT_PAGE)
+        return matches[0]["article"]
     downloadable = [
         item for item in records
         if item["article"].locator(DOWNLOAD_ALL_SELECTOR).count() > 0
@@ -2228,7 +3206,10 @@ def command_download_latest(args: argparse.Namespace) -> dict[str, Any]:
             goto_video_page(page)
             wait_for_history_hydration(page)
             article = select_result_article(
-                page, image=False, task_id=getattr(args, "task_id", None)
+                page,
+                image=False,
+                task_id=getattr(args, "task_id", None),
+                result_fingerprint=getattr(args, "result_fingerprint", None),
             )
             if "已完成" not in normalized_text(article.inner_text()):
                 raise CliError("NO_COMPLETED_RESULT", "指定视频任务尚未完成。", EXIT_DOWNLOAD)
@@ -3423,6 +4404,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_generation_options(generate)
     generate.add_argument("--confirm", action="store_true", help="明确确认提交并消耗额度")
     generate.add_argument("--wait-seconds", type=int, choices=range(1, 301), default=300)
+    generate.add_argument(
+        "--return-on-identity",
+        action="store_true",
+        help="确认远端任务身份后立即返回，由调用方继续轮询",
+    )
+    generate.add_argument(
+        "--task-title",
+        help="获得稳定任务 ID 后，通过网页原生三点菜单重命名该任务",
+    )
 
     generate_batch = sub.add_parser(
         "generate-video-batch",
@@ -3451,12 +4441,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_batch_generation_options(generate_batch)
     generate_batch.add_argument("--batch-file", required=True, help="JSON 数组，每条包含 prompt 和 duration_seconds")
+    generate_batch.add_argument(
+        "--preview-out",
+        help="第一条任务填好且点击发送前，将审核页面保存为 PNG",
+    )
     generate_batch.add_argument("--confirm", action="store_true", help="明确确认提交整批任务并消耗额度")
-    generate_batch.add_argument("--wait-seconds", type=int, choices=range(1, 301), default=45)
+    generate_batch.add_argument(
+        "--wait-seconds",
+        type=int,
+        choices=range(1, 301),
+        default=15,
+        help="每条提交后等待网页给出可追踪任务身份的最长秒数",
+    )
 
     download = sub.add_parser("download-latest", help="下载历史记录中的最新成片")
     download.add_argument("--out", required=True)
     download.add_argument("--task-id", help="指定 MindSync 远端任务 ID，避免下载错历史任务")
+    download.add_argument("--result-fingerprint", help="按唯一结果卡片指纹精确下载")
     download.add_argument("--force", action="store_true")
     download.add_argument("--headless", action="store_true", help="后台运行；遇到风控时请去掉")
 
@@ -3494,6 +4495,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_image_generation_options(generate_image)
     generate_image.add_argument("--confirm", action="store_true", help="明确确认提交并消耗额度")
     generate_image.add_argument("--wait-seconds", type=int, choices=range(1, 301), default=300)
+    generate_image.add_argument(
+        "--return-on-identity",
+        action="store_true",
+        help="确认远端任务身份后立即返回，由调用方继续轮询",
+    )
 
     download_image = sub.add_parser(
         "download-latest-image", help="下载历史记录中的最新图片"
@@ -3505,7 +4511,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status-latest", help="查询最新视频任务状态")
     status.add_argument("--task-id", help="指定 MindSync 远端任务 ID")
+    status.add_argument("--result-fingerprint", help="按唯一结果卡片指纹精确查询")
     status.add_argument("--headless", action="store_true", help="后台运行；遇到风控时请去掉")
+
+    history_snapshot = sub.add_parser(
+        "history-snapshot", help="只读获取最近视频任务状态快照"
+    )
+    history_snapshot.add_argument("--limit", type=int, choices=range(1, 101), default=30)
+    history_snapshot.add_argument(
+        "--headless", action="store_true", help="后台运行；遇到风控时请去掉"
+    )
 
     status_image = sub.add_parser("status-latest-image", help="查询最新图片任务状态")
     status_image.add_argument("--task-id", help="指定 MindSync 远端任务 ID")
@@ -3578,7 +4593,7 @@ def build_parser() -> argparse.ArgumentParser:
         login, doctor, doctor_image, doctor_remove_subtitles,
         prepare_remove_subtitles, remove_subtitles, status_remove_subtitles,
         download_remove_subtitles, prepare, generate, generate_batch, download,
-        prepare_image, generate_image, download_image, status, status_image,
+        prepare_image, generate_image, download_image, status, history_snapshot, status_image,
         person_assets, download_person_asset, benchmark_recent, match_xlsx,
     )
     for command_parser in command_parsers:
@@ -3624,6 +4639,8 @@ def main(argv: list[str] | None = None) -> int:
             result = command_download_latest_image(args)
         elif args.command == "status-latest":
             result = command_status_latest(args)
+        elif args.command == "history-snapshot":
+            result = command_history_snapshot(args)
         elif args.command == "status-latest-image":
             result = command_status_latest_image(args)
         elif args.command == "assets-list":

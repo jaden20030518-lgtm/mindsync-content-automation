@@ -33,6 +33,7 @@ work/mindsync-canvas/input/*
 !work/mindsync-canvas/input/.gitkeep
 work/mindsync-canvas/xlsx-inspect/extracted-media/
 work/mindsync-canvas/xlsx-inspect/output/
+work/mindsync-canvas/xlsx-inspect/output-feishu/
 outputs/mindsync-assets/
 outputs/mindsync-canvas/
 outputs/mindsync-delivery/
@@ -50,3 +51,7 @@ outputs/**/*.part
 
 # Handoff bundles are generated artifacts; build them locally when needed.
 handoff/
+
+# Agent-local diagnostics and machine-specific service definitions.
+.learnings/
+work/mindsync-canvas/com.jgpy.mindsync-delivery.plist

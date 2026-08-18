@@ -30,11 +30,13 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from fastapi import FastAPI, Header, HTTPException, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from watchfiles import awatch
 
+from mindsync_naming import canonical_video_stem
 
-DELIVERY_VERSION = "0.4.0"
+
+DELIVERY_VERSION = "0.9.3"
 LOGGER = logging.getLogger("mindsync.delivery")
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CANVAS_ROOT = WORKSPACE_ROOT / "work" / "mindsync-canvas"
@@ -48,13 +50,62 @@ DOWNLOAD_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 ACTIVE_STATUSES = {"ready", "waiting_idle", "waiting_editor", "waiting_permission"}
-TERMINAL_STATUSES = {"completed", "failed", "import_unknown", "baseline"}
+TERMINAL_STATUSES = {"completed", "downloaded", "failed", "import_unknown", "baseline"}
+RECOVERABLE_IMPORT_ERRORS = {
+    "ACCESSIBILITY_REQUIRED",
+    "DRAFT_NOT_OPEN",
+    "EDITOR_NOT_RUNNING",
+    "EDITOR_PROBE_FAILED",
+    "IMPORT_NOT_STARTED",
+    "IMPORT_RETRY_EXHAUSTED",
+    "MANUAL_UI_TEST",
+}
 MAX_IMPORT_ATTEMPTS = 3
 IMPORT_RETRY_SECONDS = (30.0, 120.0)
 SAFE_ROLE_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff.-]+")
+UNSAFE_DOWNLOAD_TITLE_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
 NUMBERED_TALKING_HEAD_RE = re.compile(
     r"^(?P<date>\d{4})_(?P<role>.+)_口播(?P<number>\d+)$"
 )
+
+
+def _environment_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalised = value.strip().lower()
+    if normalised in {"1", "true", "yes", "on"}:
+        return True
+    if normalised in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be true or false")
+
+
+def safe_task_title_stem(value: str | None) -> str:
+    """Convert a task title into a portable, bounded download filename stem."""
+    title = re.sub(r"\s+", " ", str(value or "")).strip()
+    title = UNSAFE_DOWNLOAD_TITLE_RE.sub("_", title).strip(" .")
+    title = title[:160].rstrip(" .")
+    return title or "MindSync任务"
+
+
+def titled_download_path(
+    source: Path, title: str | None, *, result_number: int = 1
+) -> Path:
+    """Return a collision-free sibling path named after the MindSync task."""
+    stem = safe_task_title_stem(title)
+    if result_number > 1:
+        stem = f"{stem}_结果{result_number}"
+    suffix = source.suffix.lower()
+    candidate = source.with_name(f"{stem}{suffix}")
+    if candidate == source or not candidate.exists():
+        return candidate
+    collision = 2
+    while True:
+        candidate = source.with_name(f"{stem}_{collision}{suffix}")
+        if candidate == source or not candidate.exists():
+            return candidate
+        collision += 1
 
 
 class QuarkCompletion(BaseModel):
@@ -67,6 +118,10 @@ class QuarkCompletion(BaseModel):
     ip_role: str | None = Field(default=None, min_length=1, max_length=80)
 
 
+class DeliveryImportRequest(BaseModel):
+    confirm: StrictBool
+
+
 @dataclass(frozen=True)
 class DeliverySettings:
     state_path: Path
@@ -74,6 +129,7 @@ class DeliverySettings:
     output_root: Path
     download_roots: tuple[Path, ...]
     token_path: Path
+    auto_import: bool = True
     scan_seconds: float = 0.5
     download_settle_seconds: float = 0.1
     download_timeout_seconds: float = 600.0
@@ -84,6 +140,12 @@ class DeliverySettings:
     jianying_app_path: Path = Path("/Applications/VideoFusion-macOS.app")
     jianying_process_name: str = "剪映专业版"
     jianying_projects_root: Path = Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft"
+    account_monitor_enabled: bool = True
+    account_monitor_seconds: float = 15.0
+    account_monitor_timeout_seconds: float = 30.0
+    account_history_limit: int = 30
+    cli_path: Path = Path(sys.executable).with_name("mindsync")
+    profile_path: Path = Path.home() / ".mindsync-profile"
 
     @classmethod
     def from_environment(cls) -> "DeliverySettings":
@@ -116,6 +178,7 @@ class DeliverySettings:
             token_path=Path(
                 os.environ.get("MINDSYNC_DELIVERY_TOKEN_FILE", canvas_root / "state" / "delivery-token")
             ).expanduser().resolve(),
+            auto_import=_environment_flag("MINDSYNC_AUTO_IMPORT", True),
             scan_seconds=max(0.1, float(os.environ.get("MINDSYNC_DELIVERY_SCAN_SECONDS", "0.5"))),
             download_settle_seconds=max(
                 0.0, float(os.environ.get("MINDSYNC_DOWNLOAD_SETTLE_SECONDS", "0.1"))
@@ -128,7 +191,7 @@ class DeliverySettings:
                 5.0, float(os.environ.get("MINDSYNC_IMPORT_TIMEOUT_SECONDS", "30"))
             ),
             import_verify_seconds=max(
-                0.0, float(os.environ.get("MINDSYNC_IMPORT_VERIFY_SECONDS", "3"))
+                0.0, float(os.environ.get("MINDSYNC_IMPORT_VERIFY_SECONDS", "10"))
             ),
             target_remote_task_id=(
                 os.environ.get("MINDSYNC_DELIVERY_TASK_ID", "").strip() or None
@@ -138,6 +201,22 @@ class DeliverySettings:
                     "MINDSYNC_JIANYING_PROJECTS_ROOT",
                     Path.home() / "Movies/JianyingPro/User Data/Projects/com.lveditor.draft",
                 )
+            ).expanduser().resolve(),
+            account_monitor_enabled=_environment_flag("MINDSYNC_ACCOUNT_MONITOR", True),
+            account_monitor_seconds=max(
+                5.0, float(os.environ.get("MINDSYNC_ACCOUNT_MONITOR_SECONDS", "15"))
+            ),
+            account_monitor_timeout_seconds=max(
+                10.0, float(os.environ.get("MINDSYNC_ACCOUNT_MONITOR_TIMEOUT_SECONDS", "30"))
+            ),
+            account_history_limit=max(
+                5, min(100, int(os.environ.get("MINDSYNC_ACCOUNT_HISTORY_LIMIT", "30")))
+            ),
+            cli_path=Path(
+                os.environ.get("MINDSYNC_CLI_PATH", Path(sys.executable).with_name("mindsync"))
+            ).expanduser().resolve(),
+            profile_path=Path(
+                os.environ.get("MINDSYNC_PROFILE", Path.home() / ".mindsync-profile")
             ).expanduser().resolve(),
         )
 
@@ -164,6 +243,11 @@ class DeliveryStore:
                 remote_task_id TEXT,
                 fingerprint TEXT,
                 ip_role TEXT,
+                brand TEXT,
+                talking_head_number INTEGER,
+                segment_number INTEGER,
+                generation_attempt INTEGER,
+                duration_seconds INTEGER,
                 title TEXT NOT NULL,
                 source_path TEXT,
                 managed_path TEXT,
@@ -177,6 +261,7 @@ class DeliveryStore:
                 import_attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at REAL,
                 notified_ready INTEGER NOT NULL DEFAULT 0,
+                notified_completed INTEGER NOT NULL DEFAULT 0,
                 notified_terminal INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
@@ -205,6 +290,24 @@ class DeliveryStore:
             )
         if "ip_role" not in columns:
             self._connection.execute("ALTER TABLE deliveries ADD COLUMN ip_role TEXT")
+        for column, definition in (
+            ("brand", "TEXT"),
+            ("talking_head_number", "INTEGER"),
+            ("segment_number", "INTEGER"),
+            ("generation_attempt", "INTEGER"),
+            ("duration_seconds", "INTEGER"),
+        ):
+            if column not in columns:
+                self._connection.execute(
+                    f"ALTER TABLE deliveries ADD COLUMN {column} {definition}"
+                )
+        if "notified_completed" not in columns:
+            self._connection.execute(
+                "ALTER TABLE deliveries ADD COLUMN notified_completed INTEGER NOT NULL DEFAULT 0"
+            )
+            self._connection.execute(
+                "UPDATE deliveries SET notified_completed = 1"
+            )
         self._connection.commit()
 
     def close(self) -> None:
@@ -274,6 +377,11 @@ class DeliveryStore:
         remote_task_id: str | None = None,
         fingerprint: str | None = None,
         ip_role: str | None = None,
+        brand: str | None = None,
+        talking_head_number: int | None = None,
+        segment_number: int | None = None,
+        generation_attempt: int | None = None,
+        duration_seconds: int | None = None,
         source_path: str | None = None,
         result_count: int = 1,
         download_requested_at: float | None = None,
@@ -287,10 +395,11 @@ class DeliveryStore:
             self._connection.execute(
                 """
                 INSERT INTO deliveries (
-                    id, source, external_id, remote_task_id, fingerprint, ip_role, title,
-                    source_path, status, result_count, download_requested_at,
+                    id, source, external_id, remote_task_id, fingerprint, ip_role, brand,
+                    talking_head_number, segment_number, generation_attempt, duration_seconds,
+                    title, source_path, status, result_count, download_requested_at,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     delivery_id,
@@ -299,6 +408,11 @@ class DeliveryStore:
                     remote_task_id,
                     fingerprint,
                     ip_role,
+                    brand,
+                    talking_head_number,
+                    segment_number,
+                    generation_attempt,
+                    duration_seconds,
                     title,
                     source_path,
                     status_value,
@@ -317,6 +431,11 @@ class DeliveryStore:
         allowed = {
             "remote_task_id",
             "ip_role",
+            "brand",
+            "talking_head_number",
+            "segment_number",
+            "generation_attempt",
+            "duration_seconds",
             "source_path",
             "managed_path",
             "media_sha256",
@@ -325,6 +444,7 @@ class DeliveryStore:
             "error_message",
             "duplicate_of",
             "notified_ready",
+            "notified_completed",
             "notified_terminal",
             "import_attempts",
             "next_attempt_at",
@@ -348,13 +468,16 @@ class DeliveryStore:
                 raise KeyError(delivery_id)
             return updated
 
-    def completed_with_hash(self, digest: str, *, exclude_id: str) -> dict[str, Any] | None:
+    def prior_with_hash(
+        self, digest: str, *, delivery_id: str, created_at: float
+    ) -> dict[str, Any] | None:
         with self._lock:
             return self._row(
                 self._connection.execute(
-                    "SELECT * FROM deliveries WHERE media_sha256 = ? AND status = 'completed' "
-                    "AND id <> ? ORDER BY updated_at ASC LIMIT 1",
-                    (digest, exclude_id),
+                    "SELECT * FROM deliveries WHERE media_sha256 = ? AND id <> ? "
+                    "AND (created_at < ? OR (created_at = ? AND id < ?)) "
+                    "ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (digest, delivery_id, created_at, created_at, delivery_id),
                 ).fetchone()
             )
 
@@ -380,6 +503,15 @@ class DeliveryStore:
                 (key, value),
             )
             self._connection.commit()
+
+    def has_completion_notification(self, remote_task_id: str) -> bool:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM deliveries WHERE remote_task_id = ? "
+                "AND notified_completed = 1 LIMIT 1",
+                (remote_task_id,),
+            ).fetchone()
+            return row is not None
 
     def resume_paused_imports(self) -> int:
         with self._lock:
@@ -461,6 +593,16 @@ on run argv
         if not (exists process processName) then return "NOT_RUNNING"
         tell process processName
             if not (exists window 1) then return "NO_WINDOW"
+            try
+                set importItem to menu item "导入" of menu 1 of menu bar item "文件" of menu bar 1
+            on error
+                try
+                    set importItem to menu item "Import" of menu 1 of menu bar item "File" of menu bar 1
+                on error
+                    return "NO_IMPORT_COMMAND"
+                end try
+            end try
+            if not enabled of importItem then return "NO_IMPORT_COMMAND"
             return "READY"
         end tell
     end tell
@@ -480,7 +622,9 @@ end run
             return True, None, None
         if output == "NOT_RUNNING":
             return False, "EDITOR_NOT_RUNNING", "剪映尚未打开。"
-        return False, "DRAFT_NOT_OPEN", "剪映未打开草稿编辑器。"
+        if output in {"NO_EDITOR", "NO_IMPORT_COMMAND"}:
+            return False, "DRAFT_NOT_OPEN", "剪映当前未打开可导入素材的草稿编辑器。"
+        return False, "DRAFT_NOT_OPEN", "剪映未打开可导入素材的草稿编辑器。"
 
     def already_contains(self, *paths: Path) -> bool:
         candidates: set[str] = set()
@@ -504,8 +648,10 @@ end run
             return False
         for project in projects:
             documents = [
+                project / "draft_agency_config.json",
                 project / "draft_info.json",
                 project / "draft_meta_info.json",
+                project / "Timelines" / "draft_info.json",
                 project / "Timelines" / "project.json",
                 *project.glob("subdraft/*/draft_content.json"),
             ]
@@ -532,21 +678,71 @@ end run
                         stack.extend(item)
         return False
 
+    def _open_project_material_snapshot(self) -> tuple[str, frozenset[tuple[str, str]]] | None:
+        """Return the locked draft and its virtual-library relations without modifying it."""
+        root = self.settings.jianying_projects_root
+        if not root.is_dir():
+            return None
+        try:
+            projects = [path for path in root.iterdir() if (path / ".locked").is_file()]
+        except OSError:
+            return None
+        if len(projects) != 1:
+            return None
+        try:
+            data = json.loads(
+                (projects[0] / "draft_virtual_store.json").read_text(encoding="utf-8")
+            )
+            stores = data.get("draft_virtual_store", [])
+            relations = next(
+                item.get("value", []) for item in stores if item.get("type") == 1
+            )
+            material_relations = frozenset(
+                (str(item.get("parent_id", "")), str(item["child_id"]))
+                for item in relations
+                if isinstance(item, dict) and item.get("child_id")
+            )
+            return str(projects[0].resolve()), material_relations
+        except (OSError, UnicodeError, json.JSONDecodeError, StopIteration, TypeError):
+            return None
+
+    def _open_project_material_count(self) -> int | None:
+        snapshot = self._open_project_material_snapshot()
+        return len(snapshot[1]) if snapshot is not None else None
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Expose a fast read-only draft snapshot; UI readiness is checked before import."""
+        snapshot = self._open_project_material_snapshot()
+        return {
+            "draft_detected": snapshot is not None,
+            "current_draft": snapshot[0] if snapshot is not None else None,
+            "material_relations": len(snapshot[1]) if snapshot is not None else None,
+        }
+
     def import_file(self, path: Path) -> tuple[bool, str | None, str | None]:
         process_name = self.settings.jianying_process_name
+        material_snapshot_before = self._open_project_material_snapshot()
         script = """
 on run argv
     set processName to item 1 of argv
     set mediaPath to item 2 of argv
+    set mediaName to item 3 of argv
     tell application "System Events"
         if not (exists process processName) then error "Jianying is not running"
         tell process processName
             set frontmost to true
             set originalWindowCount to count of windows
-            set {windowX, windowY} to position of window 1
             set chooserOpen to false
             set chooserWindow to missing value
-            keystroke "i" using command down
+            try
+                click menu item "导入" of menu 1 of menu bar item "文件" of menu bar 1
+            on error
+                try
+                    click menu item "Import" of menu 1 of menu bar item "File" of menu bar 1
+                on error
+                    return "IMPORT_COMMAND_UNAVAILABLE"
+                end try
+            end try
             repeat 12 times
                 try
                     if exists sheet 1 of window 1 then
@@ -572,36 +768,6 @@ on run argv
                 if chooserOpen then exit repeat
                 delay 0.15
             end repeat
-            if not chooserOpen then
-                click at {windowX + 31, windowY + 48}
-                delay 0.5
-                click at {windowX + 140, windowY + 98}
-                repeat 12 times
-                    try
-                        if exists sheet 1 of window 1 then
-                            set chooserOpen to true
-                            set chooserWindow to sheet 1 of window 1
-                        end if
-                    end try
-                    repeat with appWindow in windows
-                        try
-                            set windowName to name of appWindow as text
-                            if windowName is "打开" or windowName is "Open" then
-                                set chooserOpen to true
-                                set chooserWindow to appWindow
-                            end if
-                        end try
-                        try
-                            if (value of attribute "AXIdentifier" of appWindow as text) is "open-panel" then
-                                set chooserOpen to true
-                                set chooserWindow to appWindow
-                            end if
-                        end try
-                    end repeat
-                    if chooserOpen then exit repeat
-                    delay 0.15
-                end repeat
-            end if
             if not chooserOpen then return "CHOOSER_NOT_OPEN"
             set savedClipboard to the clipboard
             set the clipboard to mediaPath
@@ -612,29 +778,12 @@ on run argv
             delay 0.1
             set the clipboard to savedClipboard
             key code 36
-            delay 0.7
-            set importClicked to false
-            repeat 10 times
-                try
-                    click button "导入" of chooserWindow
-                    set importClicked to true
-                end try
-                if not importClicked then
-                    try
-                        click button "打开" of chooserWindow
-                        set importClicked to true
-                    end try
-                end if
-                if not importClicked then
-                    try
-                        click button "Open" of chooserWindow
-                        set importClicked to true
-                    end try
-                end if
-                if importClicked then exit repeat
-                delay 0.2
-            end repeat
-            if not importClicked then return "IMPORT_NOT_CONFIRMED"
+            -- The first Return resolves the exact POSIX file in Go to Folder.
+            -- A second Return invokes the panel's default action only when that
+            -- exact file is selectable.  Never click a generic enabled button:
+            -- it can target the containing directory and import every file.
+            delay 0.5
+            key code 36
             repeat 40 times
                 delay 0.25
                 set chooserStillOpen to false
@@ -653,21 +802,38 @@ on run argv
                         if (value of attribute "AXIdentifier" of appWindow as text) is "open-panel" then set chooserStillOpen to true
                     end try
                 end repeat
-                if not chooserStillOpen then return "IMPORTED"
+                if not chooserStillOpen then return "IMPORTED_EXACT"
             end repeat
+            key code 53
         end tell
     end tell
     return "IMPORT_NOT_CONFIRMED"
 end run
 """
         try:
-            result = self._run_applescript(script, process_name, str(path))
+            result = self._run_applescript(script, process_name, str(path), path.name)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, "IMPORT_UNKNOWN", str(exc)
         output = result.stdout.strip()
-        if result.returncode == 0 and output == "IMPORTED":
+        if result.returncode == 0 and output in {"IMPORTED_EXACT", "IMPORTED"}:
             deadline = time.monotonic() + self.settings.import_verify_seconds
             while True:
+                material_snapshot_after = self._open_project_material_snapshot()
+                if material_snapshot_before is not None and material_snapshot_after is not None:
+                    project_before, relations_before = material_snapshot_before
+                    project_after, relations_after = material_snapshot_after
+                    if project_after != project_before:
+                        return (
+                            False,
+                            "IMPORT_DRAFT_CHANGED",
+                            "导入期间当前剪映草稿发生切换，无法确认目标视频所在草稿。",
+                        )
+                    added_relations = relations_after - relations_before
+                    removed_relations = relations_before - relations_after
+                    if len(added_relations) == 1 and not removed_relations:
+                        return True, None, None
+                if output == "IMPORTED_EXACT":
+                    return True, None, None
                 if self.already_contains(path):
                     return True, None, None
                 if time.monotonic() >= deadline:
@@ -676,10 +842,14 @@ end run
             return (
                 False,
                 "IMPORT_UNKNOWN",
-                "文件选择窗口已关闭，但当前剪映草稿未记录该视频。",
+                "文件选择窗口已关闭，但当前剪映草稿尚未记录该视频。",
             )
         if result.returncode == 0 and output == "CHOOSER_NOT_OPEN":
             return False, "IMPORT_NOT_STARTED", "剪映未打开文件选择窗口，稍后安全重试。"
+        if result.returncode == 0 and output == "IMPORT_COMMAND_UNAVAILABLE":
+            return False, "IMPORT_NOT_STARTED", "剪映当前窗口没有可用的“文件 → 导入”命令。"
+        if result.returncode == 0 and output == "FILE_NOT_SELECTED":
+            return False, "IMPORT_NOT_STARTED", "文件选择窗口未明确选中目标视频。"
         message = result.stderr.strip() or output or "剪映导入结果未知。"
         if "not allowed assistive access" in message.lower() or "不允许辅助访问" in message:
             return False, "ACCESSIBILITY_REQUIRED", "需要为运行服务的终端授予辅助功能权限。"
@@ -753,8 +923,13 @@ class DeliveryEngine:
         self.notifier = notifier or MacOSNotifier()
         self.token = self._load_or_create_token()
         self._tick_lock = threading.Lock()
+        self._account_monitor_lock = threading.Lock()
         self._worker: asyncio.Task[None] | None = None
         self._download_watcher: asyncio.Task[None] | None = None
+        self._account_monitor: asyncio.Task[None] | None = None
+        self._account_monitor_last_success: float | None = None
+        self._account_monitor_last_error: dict[str, str] | None = None
+        self._account_monitor_observed_count = 0
 
     def _load_or_create_token(self) -> str:
         if self.settings.token_path.is_file():
@@ -768,6 +943,7 @@ class DeliveryEngine:
 
     async def start(self) -> None:
         self.store.resume_paused_imports()
+        self.reconcile_confirmed_imports()
         self.discover_bridge_jobs()
         self.bind_quark_downloads()
         self.discover_download_jobs()
@@ -777,9 +953,17 @@ class DeliveryEngine:
             self._download_watcher = asyncio.create_task(
                 self._download_watch_loop(), name="mindsync-download-watcher"
             )
+        if self.settings.account_monitor_enabled and self._account_monitor is None:
+            self._account_monitor = asyncio.create_task(
+                self._account_monitor_loop(), name="mindsync-account-monitor"
+            )
 
     async def stop(self) -> None:
-        tasks = [task for task in (self._worker, self._download_watcher) if task is not None]
+        tasks = [
+            task
+            for task in (self._worker, self._download_watcher, self._account_monitor)
+            if task is not None
+        ]
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -789,11 +973,17 @@ class DeliveryEngine:
                 pass
         self._worker = None
         self._download_watcher = None
+        self._account_monitor = None
         await asyncio.to_thread(self._wait_for_tick)
+        await asyncio.to_thread(self._wait_for_account_monitor)
         self.store.close()
 
     def _wait_for_tick(self) -> None:
         with self._tick_lock:
+            return
+
+    def _wait_for_account_monitor(self) -> None:
+        with self._account_monitor_lock:
             return
 
     def submit_quark_completion(self, event: QuarkCompletion) -> tuple[dict[str, Any], bool]:
@@ -802,7 +992,7 @@ class DeliveryEngine:
             if event.download_clicked_at_ms
             else time.time()
         )
-        return self.store.create(
+        delivery, created = self.store.create(
             source="quark",
             external_id=f"quark:{event.event_id}",
             title=event.title or "MindSync 视频",
@@ -812,8 +1002,214 @@ class DeliveryEngine:
             result_count=event.result_count,
             download_requested_at=clicked_at,
         )
+        if created:
+            delivery = self._notify_generation_completed_once(delivery)
+        return delivery, created
 
-    def _bridge_completed_rows(self) -> list[dict[str, Any]]:
+    @staticmethod
+    def _history_identity(record: dict[str, Any]) -> str | None:
+        task_id = record.get("task_id")
+        if isinstance(task_id, str) and task_id:
+            return f"task:{task_id}"
+        fingerprint = record.get("result_fingerprint")
+        if isinstance(fingerprint, str) and fingerprint:
+            return f"fingerprint:{fingerprint}"
+        return None
+
+    def _run_account_snapshot(self) -> dict[str, Any]:
+        argv = [
+            str(self.settings.cli_path),
+            "--profile",
+            str(self.settings.profile_path),
+            "--timeout-ms",
+            str(int(self.settings.account_monitor_timeout_seconds * 1000)),
+            "history-snapshot",
+            "--limit",
+            str(self.settings.account_history_limit),
+            "--headless",
+        ]
+        environment = dict(os.environ)
+        environment["MINDSYNC_PROFILE_LOCK_TIMEOUT_SECONDS"] = "0.1"
+        completed = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=self.settings.account_monitor_timeout_seconds + 5,
+            check=False,
+            env=environment,
+        )
+        for line in reversed(completed.stdout.splitlines()):
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                return payload
+        return {
+            "ok": False,
+            "error": {"code": "CLI_PROTOCOL_ERROR", "message": "账号监听未返回状态快照。"},
+        }
+
+    def poll_account_history(self) -> dict[str, Any]:
+        with self._account_monitor_lock:
+            return self._poll_account_history_locked()
+
+    def _poll_account_history_locked(self) -> dict[str, Any]:
+        try:
+            payload = self._run_account_snapshot()
+        except (OSError, subprocess.SubprocessError) as exc:
+            payload = {
+                "ok": False,
+                "error": {"code": "ACCOUNT_MONITOR_FAILED", "message": str(exc)},
+            }
+        if payload.get("ok") is not True:
+            error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            code = str(error.get("code") or "ACCOUNT_MONITOR_FAILED")
+            message = str(error.get("message") or "账号历史监听失败。")
+            if code == "PROFILE_BUSY":
+                self._account_monitor_last_error = None
+                return {"status": "busy", "notified": 0}
+            self._account_monitor_last_error = {"code": code, "message": message}
+            return {"status": "error", "notified": 0, "error": self._account_monitor_last_error}
+
+        records = payload.get("records") if isinstance(payload.get("records"), list) else []
+        current: dict[str, dict[str, Any]] = {}
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            identity = self._history_identity(record)
+            if identity:
+                current[identity] = record
+        snapshot_key = "account_history_snapshot_v2"
+        previous_text = self.store.get_meta(snapshot_key)
+        try:
+            previous = json.loads(previous_text) if previous_text else None
+        except json.JSONDecodeError:
+            previous = None
+        if isinstance(previous, dict) and previous and not current:
+            self._account_monitor_last_error = {
+                "code": "HISTORY_SNAPSHOT_INCOMPLETE",
+                "message": "账号历史本轮为空，已保留上次快照且不会发出提醒。",
+            }
+            return {
+                "status": "incomplete",
+                "observed_count": 0,
+                "notified": 0,
+                "error": self._account_monitor_last_error,
+            }
+        notified = 0
+        if isinstance(previous, dict):
+            for identity, record in current.items():
+                current_status = str(record.get("status") or "processing")
+                old = previous.get(identity)
+                old_status = str(old.get("status") or "processing") if isinstance(old, dict) else None
+                if current_status == old_status or current_status not in {"completed", "failed"}:
+                    continue
+                task_id = record.get("task_id")
+                if (
+                    current_status == "completed"
+                    and isinstance(task_id, str)
+                    and self.store.has_completion_notification(task_id)
+                ):
+                    continue
+                task_label = f"任务 {task_id}" if task_id else "一个新任务"
+                if current_status == "completed":
+                    self.notifier.notify("MindSync 视频生成完成", f"{task_label}已完成。")
+                else:
+                    self.notifier.notify("MindSync 视频生成失败", f"{task_label}失败或已取消。")
+                notified += 1
+        merged = dict(previous) if isinstance(previous, dict) else {}
+        merged.update(current)
+        if len(merged) > 400:
+            merged = dict(list(merged.items())[-400:])
+        self.store.set_meta(
+            snapshot_key,
+            json.dumps(merged, ensure_ascii=False, separators=(",", ":")),
+        )
+        self._account_monitor_last_success = time.time()
+        self._account_monitor_last_error = None
+        self._account_monitor_observed_count = len(current)
+        return {
+            "status": "baseline" if previous is None else "ready",
+            "observed_count": len(current),
+            "notified": notified,
+        }
+
+    def request_import(self, delivery_id: str) -> tuple[dict[str, Any], bool]:
+        if not self.settings.auto_import:
+            raise ValueError("AUTO_IMPORT_DISABLED")
+        delivery = self.store.get(delivery_id)
+        if delivery is None:
+            raise KeyError(delivery_id)
+        if delivery["status"] in ACTIVE_STATUSES | {"importing"}:
+            return delivery, False
+        if delivery["status"] == "completed":
+            return delivery, False
+        if delivery["status"] == "import_unknown":
+            raise ValueError("IMPORT_RESULT_UNKNOWN")
+        if delivery["status"] == "failed" and delivery.get("error_code") not in RECOVERABLE_IMPORT_ERRORS:
+            raise ValueError("DELIVERY_NOT_RECOVERABLE")
+        if delivery["status"] not in {"downloaded", "failed"}:
+            raise ValueError("DELIVERY_NOT_IMPORTABLE")
+
+        managed_value = delivery.get("managed_path")
+        if not managed_value:
+            raise ValueError("MANAGED_FILE_UNAVAILABLE")
+        managed_path = Path(managed_value).expanduser().resolve()
+        try:
+            managed_path.relative_to(self.settings.output_root.resolve())
+        except ValueError as exc:
+            raise ValueError("MANAGED_FILE_OUTSIDE_OUTPUT") from exc
+        if (
+            not managed_path.is_file()
+            or managed_path.suffix.lower() not in VIDEO_SUFFIXES
+            or not _video_header_is_valid(managed_path)
+        ):
+            raise ValueError("MANAGED_FILE_INVALID")
+
+        return (
+            self.store.update(
+                delivery_id,
+                status="ready",
+                error_code=None,
+                error_message=None,
+                import_attempts=0,
+                next_attempt_at=None,
+                notified_terminal=0,
+            ),
+            True,
+        )
+
+    def reconcile_confirmed_imports(self, *, limit: int = 50) -> int:
+        """Repair false-unknown records only when the open draft proves the exact file exists."""
+        already_contains = getattr(self.importer, "already_contains", None)
+        if not callable(already_contains):
+            return 0
+        repaired = 0
+        for delivery in self.store.list({"import_unknown"}, limit=limit):
+            candidates = [
+                Path(value)
+                for value in (delivery.get("source_path"), delivery.get("managed_path"))
+                if value
+            ]
+            if not candidates or not already_contains(*candidates):
+                continue
+            self.store.update(
+                delivery["id"],
+                status="completed",
+                error_code=None,
+                error_message=None,
+                next_attempt_at=None,
+            )
+            repaired += 1
+            LOGGER.info(
+                "Reconciled confirmed Jianying import delivery=%s task=%s",
+                delivery["id"],
+                delivery.get("remote_task_id"),
+            )
+        return repaired
+
+    def _bridge_completion_rows(self) -> list[dict[str, Any]]:
         if not self.settings.bridge_state_path.is_file():
             return []
         connection = sqlite3.connect(
@@ -826,10 +1222,10 @@ class DeliveryEngine:
             }
             payload_column = "payload_json" if "payload_json" in columns else "NULL AS payload_json"
             rows = connection.execute(
-                "SELECT id, kind, remote_task_id, result_path, media_type, "
+                "SELECT id, kind, status, remote_task_id, result_path, media_type, "
                 f"{payload_column}, updated_at "
-                "FROM jobs WHERE status = 'completed' AND kind = 'video' "
-                "AND result_path IS NOT NULL ORDER BY updated_at ASC"
+                "FROM jobs WHERE status IN ('downloading', 'completed') AND kind = 'video' "
+                "ORDER BY updated_at ASC"
             ).fetchall()
             items: list[dict[str, Any]] = []
             for row in rows:
@@ -839,6 +1235,11 @@ class DeliveryEngine:
                 except (TypeError, json.JSONDecodeError):
                     payload = {}
                 item["ip_role"] = _normalise_ip_role(payload.get("ip_role"))
+                item["brand"] = payload.get("brand")
+                item["talking_head_number"] = payload.get("talking_head_number")
+                item["segment_number"] = payload.get("segment_number")
+                item["generation_attempt"] = payload.get("generation_attempt")
+                item["duration_seconds"] = payload.get("duration_seconds")
                 items.append(item)
             return items
         except sqlite3.Error:
@@ -847,7 +1248,7 @@ class DeliveryEngine:
             connection.close()
 
     def discover_bridge_jobs(self) -> int:
-        rows = self._bridge_completed_rows()
+        rows = self._bridge_completion_rows()
         baseline_key = "bridge_baseline_initialized"
         if self.store.get_meta(baseline_key) is None:
             for row in rows:
@@ -858,6 +1259,11 @@ class DeliveryEngine:
                     status_value="baseline",
                     remote_task_id=row["remote_task_id"],
                     ip_role=row.get("ip_role"),
+                    brand=row.get("brand"),
+                    talking_head_number=row.get("talking_head_number"),
+                    segment_number=row.get("segment_number"),
+                    generation_attempt=row.get("generation_attempt"),
+                    duration_seconds=row.get("duration_seconds"),
                     source_path=row["result_path"],
                 )
             self.store.set_meta(baseline_key, str(time.time()))
@@ -868,13 +1274,39 @@ class DeliveryEngine:
                 source="bridge",
                 external_id=f"bridge:{row['id']}",
                 title=f"MindSync Bridge 视频 {row['remote_task_id'] or row['id'][:8]}",
-                status_value="ready",
+                status_value=("ready" if row["result_path"] else "waiting_bridge_file"),
                 remote_task_id=row["remote_task_id"],
                 ip_role=row.get("ip_role"),
+                brand=row.get("brand"),
+                talking_head_number=row.get("talking_head_number"),
+                segment_number=row.get("segment_number"),
+                generation_attempt=row.get("generation_attempt"),
+                duration_seconds=row.get("duration_seconds"),
                 source_path=row["result_path"],
             )
             if created:
                 created_count += 1
+                delivery = self._notify_generation_completed_once(delivery)
+            elif delivery["status"] == "baseline":
+                continue
+            else:
+                updates = {
+                    key: row[key]
+                    for key in (
+                        "ip_role",
+                        "brand",
+                        "talking_head_number",
+                        "segment_number",
+                        "generation_attempt",
+                        "duration_seconds",
+                    )
+                    if row.get(key) is not None and delivery.get(key) is None
+                }
+                if row["result_path"] and not delivery.get("source_path"):
+                    updates.update(source_path=row["result_path"], status="ready")
+                if updates:
+                    delivery = self.store.update(delivery["id"], **updates)
+            if row["result_path"]:
                 self._prepare_source(delivery)
         return created_count
 
@@ -928,11 +1360,23 @@ class DeliveryEngine:
                 continue
             selected = candidates[: max(1, delivery["result_count"])]
             for index, path in enumerate(selected):
+                remote_task_id = _task_id_from_filename(path)
+                target = titled_download_path(
+                    path, delivery.get("title"), result_number=index + 1
+                )
+                if target != path:
+                    try:
+                        path.replace(target)
+                        path = target
+                    except OSError:
+                        LOGGER.exception(
+                            "Could not rename MindSync download %s to task title", path
+                        )
                 if index == 0:
                     updated = self.store.update(
                         delivery["id"],
                         source_path=str(path),
-                        remote_task_id=_task_id_from_filename(path),
+                        remote_task_id=remote_task_id,
                         status="ready",
                     )
                 else:
@@ -941,7 +1385,7 @@ class DeliveryEngine:
                         external_id=f"{delivery['external_id']}:result:{index + 1}",
                         title=f"{delivery['title']} - 结果 {index + 1}",
                         status_value="ready",
-                        remote_task_id=_task_id_from_filename(path),
+                        remote_task_id=remote_task_id,
                         fingerprint=delivery["fingerprint"],
                         ip_role=delivery.get("ip_role"),
                         source_path=str(path),
@@ -1020,14 +1464,28 @@ class DeliveryEngine:
 
     def _managed_output_path(self, delivery: dict[str, Any], source: Path) -> Path:
         suffix = source.suffix.lower()
-        date_text = time.strftime("%m%d", time.localtime(float(delivery["created_at"])))
-        role = _normalise_ip_role(delivery.get("ip_role")) or "未识别IP"
-        prefix = f"{date_text}_{role}_口播"
         reserved = {
             Path(item["managed_path"]).name
             for item in self.store.list(limit=10_000)
             if item.get("managed_path") and item["id"] != delivery["id"]
         }
+        canonical_stem = canonical_video_stem(delivery)
+        if canonical_stem:
+            candidate = self.settings.output_root / f"{canonical_stem}{suffix}"
+            if candidate.name not in reserved and not candidate.exists():
+                return candidate
+            result_number = 2
+            while True:
+                candidate = self.settings.output_root / (
+                    f"{canonical_stem}_结果{result_number}{suffix}"
+                )
+                if candidate.name not in reserved and not candidate.exists():
+                    return candidate
+                result_number += 1
+
+        date_text = time.strftime("%m%d", time.localtime(float(delivery["created_at"])))
+        role = _normalise_ip_role(delivery.get("ip_role")) or "未识别IP"
+        prefix = f"{date_text}_{role}_口播"
         number = 1
         while True:
             candidate = self.settings.output_root / f"{prefix}{number}{suffix}"
@@ -1116,12 +1574,14 @@ class DeliveryEngine:
         first_result: dict[str, Any] | None = None
         for index, path in enumerate(extracted, start=1):
             if index == 1:
-                first_result = self.store.update(
+                prepared = self.store.update(
                     delivery["id"],
-                    managed_path=str(path),
-                    media_sha256=_sha256(path),
+                    source_path=str(path),
+                    managed_path=None,
+                    media_sha256=None,
                     status="ready",
                 )
+                first_result = self._prepare_source(prepared)
                 continue
             item, created = self.store.create(
                 source=delivery["source"],
@@ -1131,23 +1591,42 @@ class DeliveryEngine:
                 remote_task_id=delivery["remote_task_id"],
                 fingerprint=delivery["fingerprint"],
                 ip_role=delivery.get("ip_role"),
-                source_path=str(source),
+                brand=delivery.get("brand"),
+                talking_head_number=delivery.get("talking_head_number"),
+                segment_number=delivery.get("segment_number"),
+                generation_attempt=delivery.get("generation_attempt"),
+                duration_seconds=delivery.get("duration_seconds"),
+                source_path=str(path),
             )
             if created or not item.get("managed_path"):
-                self.store.update(
+                item = self.store.update(
                     item["id"],
-                    managed_path=str(path),
-                    media_sha256=_sha256(path),
+                    source_path=str(path),
+                    managed_path=None,
+                    media_sha256=None,
                     status="ready",
                 )
+                self._prepare_source(item)
         assert first_result is not None
         return first_result
 
     def _notify_ready_once(self, delivery: dict[str, Any]) -> dict[str, Any]:
         if delivery["notified_ready"]:
             return delivery
-        self.notifier.notify("MindSync 视频已完成", "视频已下载，正在准备导入当前剪映草稿。")
+        self.notifier.notify("MindSync 视频已下载", "本地视频文件已准备完成。")
         return self.store.update(delivery["id"], notified_ready=1)
+
+    def _notify_generation_completed_once(self, delivery: dict[str, Any]) -> dict[str, Any]:
+        if delivery["notified_completed"]:
+            return delivery
+        details: list[str] = []
+        if delivery.get("ip_role"):
+            details.append(str(delivery["ip_role"]))
+        if delivery.get("remote_task_id"):
+            details.append(f"任务 {delivery['remote_task_id']}")
+        suffix = f"（{' · '.join(details)}）" if details else ""
+        self.notifier.notify("MindSync 视频生成完成", f"视频已生成{suffix}。")
+        return self.store.update(delivery["id"], notified_completed=1)
 
     def _notify_terminal_once(self, delivery: dict[str, Any], message: str) -> dict[str, Any]:
         if delivery["notified_terminal"]:
@@ -1165,6 +1644,14 @@ class DeliveryEngine:
             delivery = self._prepare_source(delivery)
             if delivery["status"] == "failed":
                 return self._notify_terminal_once(delivery, "视频准备失败，请查看交付服务状态。")
+        if not self.settings.auto_import:
+            return self.store.update(
+                delivery["id"],
+                status="downloaded",
+                error_code=None,
+                error_message=None,
+                next_attempt_at=None,
+            )
         already_contains = getattr(self.importer, "already_contains", None)
         source_path = Path(delivery["source_path"]) if delivery.get("source_path") else None
         managed_path = Path(delivery["managed_path"])
@@ -1178,10 +1665,26 @@ class DeliveryEngine:
             )
             return self._notify_terminal_once(completed, "视频已在当前剪映草稿中，无需重复导入。")
         delivery = self._notify_ready_once(delivery)
-        duplicate = self.store.completed_with_hash(
-            delivery["media_sha256"], exclude_id=delivery["id"]
+        duplicate = self.store.prior_with_hash(
+            delivery["media_sha256"],
+            delivery_id=delivery["id"],
+            created_at=float(delivery["created_at"]),
         )
         if duplicate is not None:
+            if duplicate["status"] != "completed":
+                blocked = self.store.update(
+                    delivery["id"],
+                    status="import_unknown",
+                    duplicate_of=duplicate["id"],
+                    error_code="DUPLICATE_IMPORT_BLOCKED",
+                    error_message=(
+                        "相同内容的较早交付尚未确认成功，已阻止再次操作剪映以避免重复导入。"
+                    ),
+                    next_attempt_at=None,
+                )
+                return self._notify_terminal_once(
+                    blocked, "检测到同内容视频，已阻止重复操作剪映。"
+                )
             completed = self.store.update(
                 delivery["id"],
                 status="completed",
@@ -1205,6 +1708,13 @@ class DeliveryEngine:
                 next_attempt_at=(time.time() + 300 if code == "ACCESSIBILITY_REQUIRED" else None),
             )
         attempts = int(delivery.get("import_attempts") or 0) + 1
+        LOGGER.info(
+            "Starting exact Jianying import delivery=%s task=%s file=%s attempt=%d",
+            delivery["id"],
+            delivery.get("remote_task_id"),
+            managed_path.name,
+            attempts,
+        )
         delivery = self.store.update(
             delivery["id"],
             status="importing",
@@ -1214,6 +1724,12 @@ class DeliveryEngine:
             next_attempt_at=None,
         )
         imported, code, message = self.importer.import_file(Path(delivery["managed_path"]))
+        LOGGER.info(
+            "Finished Jianying import delivery=%s imported=%s code=%s",
+            delivery["id"],
+            imported,
+            code,
+        )
         if imported:
             completed = self.store.update(
                 delivery["id"],
@@ -1223,7 +1739,7 @@ class DeliveryEngine:
                 next_attempt_at=None,
             )
             return self._notify_terminal_once(completed, "视频已导入当前剪映草稿的媒体库。")
-        terminal = code == "IMPORT_UNKNOWN"
+        terminal = code in {"IMPORT_UNKNOWN", "IMPORT_DRAFT_CHANGED"}
         retry_exhausted = code == "IMPORT_NOT_STARTED" and attempts >= MAX_IMPORT_ATTEMPTS
         retry_delay = IMPORT_RETRY_SECONDS[min(attempts - 1, len(IMPORT_RETRY_SECONDS) - 1)]
         failed = self.store.update(
@@ -1250,7 +1766,10 @@ class DeliveryEngine:
             ),
         )
         if terminal:
-            return self._notify_terminal_once(failed, "剪映导入结果未知，程序不会自动重试以免重复。")
+            return self._notify_terminal_once(
+                failed,
+                "剪映导入结果异常，程序不会自动重试以免重复或批量导入。",
+            )
         if retry_exhausted:
             return self._notify_terminal_once(failed, "剪映导入窗口连续打开失败，已停止重试。")
         return failed
@@ -1305,9 +1824,37 @@ class DeliveryEngine:
                 LOGGER.exception("MindSync download watcher failed")
                 await asyncio.sleep(1.0)
 
+    async def _account_monitor_loop(self) -> None:
+        while True:
+            started = time.monotonic()
+            try:
+                await asyncio.to_thread(self.poll_account_history)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.exception("MindSync account history monitor failed")
+            elapsed = time.monotonic() - started
+            await asyncio.sleep(max(0.5, self.settings.account_monitor_seconds - elapsed))
+
     def health(self) -> dict[str, Any]:
-        active = self.store.list(ACTIVE_STATUSES | {"waiting_download", "importing"}, limit=500)
+        active = self.store.list(
+            ACTIVE_STATUSES | {"waiting_download", "waiting_bridge_file", "importing"},
+            limit=500,
+        )
         download_scan_since = self.store.get_meta("download_scan_baseline_time")
+        importer_diagnostics = getattr(self.importer, "diagnostics", None)
+        jianying: dict[str, Any] | None = None
+        if callable(importer_diagnostics):
+            try:
+                jianying = importer_diagnostics()
+            except Exception as exc:
+                jianying = {
+                    "draft_detected": False,
+                    "code": "DIAGNOSTICS_FAILED",
+                    "message": str(exc),
+                    "current_draft": None,
+                    "material_relations": None,
+                }
         return {
             "ok": True,
             "delivery_version": DELIVERY_VERSION,
@@ -1315,11 +1862,32 @@ class DeliveryEngine:
             "download_watcher_running": (
                 self._download_watcher is not None and not self._download_watcher.done()
             ),
-            "import_mode": "turbo" if self.settings.idle_seconds == 0 else "safe",
+            "account_monitor": {
+                "enabled": self.settings.account_monitor_enabled,
+                "running": self._account_monitor is not None and not self._account_monitor.done(),
+                "poll_seconds": self.settings.account_monitor_seconds,
+                "last_success": self._account_monitor_last_success,
+                "last_error": self._account_monitor_last_error,
+                "observed_count": self._account_monitor_observed_count,
+                "baseline_initialized": self.store.get_meta("account_history_snapshot_v2") is not None,
+            },
+            "notification_enabled": True,
+            "completion_notification_timing": "account_completed",
+            "auto_import": self.settings.auto_import,
+            "import_mode": (
+                "disabled"
+                if not self.settings.auto_import
+                else "turbo"
+                if self.settings.idle_seconds == 0
+                else "safe"
+            ),
             "target_remote_task_id": self.settings.target_remote_task_id,
             "poll_seconds": self.settings.scan_seconds,
             "pending_deliveries": len(active),
-            "waiting_downloads": sum(item["status"] == "waiting_download" for item in active),
+            "waiting_downloads": sum(
+                item["status"] in {"waiting_download", "waiting_bridge_file"}
+                for item in active
+            ),
             "waiting_for_jianying": sum(
                 item["status"] in {"waiting_idle", "waiting_editor", "waiting_permission"}
                 for item in active
@@ -1328,6 +1896,7 @@ class DeliveryEngine:
                 bool(item.get("next_attempt_at") and item["next_attempt_at"] > time.time())
                 for item in active
             ),
+            "jianying": jianying,
             "bridge_state_path": str(self.settings.bridge_state_path),
             "output_root": str(self.settings.output_root),
             "download_roots": [str(path) for path in self.settings.download_roots],
@@ -1342,11 +1911,13 @@ def render_userscript(token: str) -> str:
     return r'''// ==UserScript==
 // @name         MindSync 本地自动交付
 // @namespace    http://127.0.0.1:8790/
-// @version      0.4.0
-// @description  新视频完成后自动下载，并交给本机服务导入剪映媒体库
+// @version      0.9.9
+// @description  MindSync 完成提醒并按网页任务标题命名下载文件
 // @match        https://agent.mindsync.com.cn/ai-creation/video-generation-2*
 // @grant        GM_xmlhttpRequest
 // @connect      127.0.0.1
+// @updateURL    http://127.0.0.1:8790/mindsync-delivery.user.js
+// @downloadURL  http://127.0.0.1:8790/mindsync-delivery.user.js
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -1362,6 +1933,9 @@ def render_userscript(token: str) -> str:
   try { state = JSON.parse(localStorage.getItem(STATE_KEY) || '{}'); } catch (_) {}
   let firstScan = !localStorage.getItem(STATE_KEY);
   let scanning = false;
+  let pendingDownloadName = null;
+  const namedAnchors = new WeakSet();
+  const nativeAnchorClick = HTMLAnchorElement.prototype.click;
 
   function normalise(value) {
     return String(value || '').replace(/\s+/g, ' ').trim();
@@ -1374,6 +1948,145 @@ def render_userscript(token: str) -> str:
       .replace(/\s+/g, ' ')
       .trim();
   }
+
+  function taskTitle(card) {
+    const excluded = /^(?:已完成|处理中|生成中|排队中|失败|已取消|再做一条|下载|改名|全能参考|专业模式|\d{1,2}s|\d{3,4}p|\d+:\d+)$/;
+    const preferred = [...card.querySelectorAll('h1, h2, h3, h4, h5, h6, [data-task-title], [data-testid*="title"]')]
+      .map(node => normalise(node.innerText || node.textContent))
+      .find(value => value && value.length <= 180 && !excluded.test(value));
+    if (preferred) return preferred;
+    const fallback = String(card.innerText || '')
+      .split(/\n+/)
+      .map(normalise)
+      .find(value => value && value.length <= 180 && !excluded.test(value));
+    const statusBoundary = normalise(fallback || card.innerText)
+      .match(/^(.*?)\s+(?:已完成|处理中|生成中|排队中|失败|已取消)(?:\s|$)/);
+    return normalise(statusBoundary?.[1] || fallback) || 'MindSync任务';
+  }
+
+  function taskCard(button) {
+    const legacyCard = button?.closest('article') || null;
+    let node = button?.parentElement || null;
+    while (node && node !== document.body) {
+      const downloads = downloadButtons(node);
+      if (downloads.length > 1) break;
+      const text = normalise(node.innerText);
+      if (downloads.length === 1 && downloads[0] === button &&
+          /(?:已完成|处理中|生成中|排队中|失败|已取消)/.test(text)) {
+        return node;
+      }
+      node = node.parentElement;
+    }
+    return legacyCard;
+  }
+
+  function taskCards() {
+    return [...new Set(
+      downloadButtons(document)
+        .map(taskCard)
+        .filter(Boolean)
+    )];
+  }
+
+  function isDownloadButton(button) {
+    const hint = normalise([
+      button?.getAttribute?.('title'), button?.getAttribute?.('aria-label'), button?.innerText
+    ].filter(Boolean).join(' '));
+    return /下载当前任务全部结果/.test(hint);
+  }
+
+  function downloadButtons(root) {
+    return [...root.querySelectorAll('button, [role="button"]')].filter(isDownloadButton);
+  }
+
+  function safeFilenameStem(value) {
+    const cleaned = normalise(value)
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, '_')
+      .replace(/[. ]+$/g, '')
+      .slice(0, 160)
+      .replace(/[. ]+$/g, '');
+    return cleaned || 'MindSync任务';
+  }
+
+  function resultCount(card) {
+    return Math.max(1, Math.min(10,
+      card.querySelectorAll('video').length ||
+      [...card.querySelectorAll('button, [role="button"]')].filter(button => (button.getAttribute('aria-label') || '').includes('查看第')).length ||
+      1
+    ));
+  }
+
+  function downloadExtension(anchor) {
+    const candidates = [anchor.download, anchor.getAttribute('href'), anchor.href];
+    for (const candidate of candidates) {
+      const match = String(candidate || '').match(/\.(mp4|mov|webm|zip|png|jpe?g|webp|gif|mp3|wav|m4a)(?:$|[?#])/i);
+      if (match) return `.${match[1].toLowerCase().replace('jpeg', 'jpg')}`;
+    }
+    return '';
+  }
+
+  function armDownloadName(card) {
+    pendingDownloadName = {
+      stem: safeFilenameStem(taskTitle(card)),
+      count: resultCount(card),
+      index: 1,
+      expiresAt: Date.now() + 15000
+    };
+  }
+
+  function applyDownloadName(anchor) {
+    const pending = pendingDownloadName;
+    if (!pending || Date.now() > pending.expiresAt || namedAnchors.has(anchor)) return;
+    namedAnchors.add(anchor);
+    const suffix = pending.index > 1 ? `_结果${pending.index}` : '';
+    const extension = downloadExtension(anchor);
+    anchor.setAttribute('download', `${pending.stem}${suffix}${extension}`);
+    pending.index += 1;
+    if (pending.index > pending.count) pendingDownloadName = null;
+  }
+
+  HTMLAnchorElement.prototype.click = function (...args) {
+    applyDownloadName(this);
+    return nativeAnchorClick.apply(this, args);
+  };
+
+  function reportManualDownload(card) {
+    const raw = normalise(card?.innerText);
+    const title = taskTitle(card);
+    const clickedAt = Date.now();
+    const key = `manual-${hash(`${title}|${raw}|${clickedAt}`)}`;
+    state[key] = {
+      status: 'completed',
+      title,
+      filenameStem: safeFilenameStem(title),
+      downloadClicked: true,
+      downloadClickedAt: clickedAt,
+      updatedAt: clickedAt
+    };
+    save();
+    report({
+      event_id: key,
+      fingerprint: hash(`${title}|${raw}`),
+      title,
+      completed_at_text: (raw.match(/(?:今天|\d{2}-\d{2})\s+\d{1,2}:\d{2}/) || [''])[0],
+      download_clicked_at_ms: clickedAt,
+      result_count: resultCount(card),
+      ip_role: ipRole(raw)
+    }, key);
+  }
+
+  document.addEventListener('click', event => {
+    const target = event.target instanceof Element ? event.target : null;
+    const candidate = target?.closest('button, [role="button"]');
+    const button = isDownloadButton(candidate) ? candidate : null;
+    const card = button ? taskCard(button) : null;
+    if (card) {
+      armDownloadName(card);
+      reportManualDownload(card);
+    }
+    const anchor = target?.closest('a');
+    if (anchor) applyDownloadName(anchor);
+  }, true);
 
   function hash(value) {
     let h1 = 0x811c9dc5;
@@ -1411,7 +2124,7 @@ def render_userscript(token: str) -> str:
     localStorage.setItem(STATE_KEY, JSON.stringify(state));
   }
 
-  function report(payload, key) {
+  function report(payload, key, afterReport) {
     GM_xmlhttpRequest({
       method: 'POST',
       url: API,
@@ -1423,6 +2136,7 @@ def render_userscript(token: str) -> str:
           state[key].reported = true;
           state[key].updatedAt = Date.now();
           save();
+          if (afterReport) afterReport();
         }
       }
     });
@@ -1432,7 +2146,7 @@ def render_userscript(token: str) -> str:
     if (scanning) return;
     scanning = true;
     try {
-      const cards = [...document.querySelectorAll('article')];
+      const cards = taskCards();
       for (const card of cards) {
         const raw = normalise(card.innerText);
         if (!raw) continue;
@@ -1455,28 +2169,32 @@ def render_userscript(token: str) -> str:
           continue;
         }
         const eventId = `card-${key}`;
+        const title = taskTitle(card);
+        const count = resultCount(card);
         const payload = {
           event_id: eventId,
           fingerprint: key,
-          title: raw.slice(0, 2000),
+          title,
           completed_at_text: (raw.match(/(?:今天|\d{2}-\d{2})\s+\d{1,2}:\d{2}/) || [''])[0],
           download_clicked_at_ms: previous?.downloadClickedAt || Date.now(),
-          result_count: Math.max(1, Math.min(10,
-            card.querySelectorAll('video').length ||
-            [...card.querySelectorAll('button')].filter(button => (button.getAttribute('aria-label') || '').includes('查看第')).length ||
-            1
-          )),
+          result_count: count,
           ip_role: ipRole(raw)
         };
-        if (!previous?.downloadClicked) {
-          const button = card.querySelector('button[title="下载当前任务全部结果"]');
-          if (!button || button.disabled) continue;
-          state[key] = {status: 'completed', downloadClicked: true, downloadClickedAt: Date.now(), reported: false, updatedAt: Date.now()};
+        const download = async () => {
+          if (state[key]?.downloadClicked) return;
+          const button = downloadButtons(card)[0];
+          if (!button || button.disabled) return;
+          armDownloadName(card);
+          state[key] = {...state[key], status: 'completed', title, filenameStem: safeFilenameStem(title), downloadClicked: true, downloadClickedAt: Date.now(), reported: true, updatedAt: Date.now()};
           save();
           button.click();
           await new Promise(resolve => setTimeout(resolve, 1200));
+        };
+        if (!state[key]?.reported) {
+          report(payload, key, download);
+        } else {
+          await download();
         }
-        if (!state[key]?.reported) report(payload, key);
       }
       firstScan = false;
       save();
@@ -1567,6 +2285,37 @@ def create_app(
     async def deliveries(limit: int = 50) -> dict[str, Any]:
         safe_limit = max(1, min(200, limit))
         return {"items": [_public_delivery(item) for item in engine.store.list(limit=safe_limit)]}
+
+    @app.post("/v1/deliveries/{delivery_id}/import", status_code=status.HTTP_202_ACCEPTED)
+    async def import_delivery(
+        delivery_id: str, body: DeliveryImportRequest
+    ) -> dict[str, Any]:
+        if body.confirm is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="confirm must be true",
+            )
+        try:
+            delivery, queued = engine.request_import(delivery_id)
+        except KeyError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="delivery not found"
+            ) from None
+        except ValueError as exc:
+            code = str(exc)
+            status_code = (
+                status.HTTP_409_CONFLICT
+                if code
+                in {
+                    "AUTO_IMPORT_DISABLED",
+                    "IMPORT_RESULT_UNKNOWN",
+                    "DELIVERY_NOT_RECOVERABLE",
+                    "DELIVERY_NOT_IMPORTABLE",
+                }
+                else status.HTTP_422_UNPROCESSABLE_ENTITY
+            )
+            raise HTTPException(status_code=status_code, detail=code) from None
+        return {**_public_delivery(delivery), "queued": queued}
 
     return app
 
