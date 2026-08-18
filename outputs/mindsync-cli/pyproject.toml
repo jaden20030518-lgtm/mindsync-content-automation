@@ -15,6 +15,7 @@ dependencies = [
   "watchfiles>=1,<2",
   "Pillow>=10,<13",
   "httpx>=0.27,<1",
+  "openai>=2,<3",
 ]
 
 [project.scripts]
@@ -25,7 +26,7 @@ mindsync-bridge = "mindsync_bridge:main"
 mindsync-delivery = "mindsync_delivery:main"
 
 [tool.setuptools]
-py-modules = ["mindsync_cli", "mindsync_mcp", "mindsync_bridge", "mindsync_delivery", "mindsync_asset_matcher", "mindsync_feishu"]
+py-modules = ["mindsync_cli", "mindsync_mcp", "mindsync_bridge", "mindsync_delivery", "mindsync_asset_matcher", "mindsync_feishu", "mindsync_xlsx_scripts", "mindsync_prompt_compiler", "mindsync_naming"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mindsync_cli.__version__"}

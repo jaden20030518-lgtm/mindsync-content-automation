@@ -3,8 +3,12 @@ import path from "node:path";
 
 import { FileBlob, SpreadsheetFile } from "@oai/artifact-tool";
 
-const inputPath = "/Users/jgpy/Downloads/Quark_Download/口播测试样本.xlsx";
-const outputDir = path.resolve("work/mindsync-canvas/xlsx-inspect/output");
+const inputPath = path.resolve(
+  process.argv[2] || "/Users/jgpy/Downloads/Quark_Download/口播测试样本.xlsx",
+);
+const outputDir = path.resolve(
+  process.argv[3] || "work/mindsync-canvas/xlsx-inspect/output",
+);
 
 await fs.mkdir(outputDir, { recursive: true });
 const input = await FileBlob.load(inputPath);

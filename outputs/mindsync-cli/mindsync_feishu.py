@@ -354,33 +354,40 @@ class FeishuExtractor:
             raise FeishuError("FEISHU_EMPTY_SOURCE", "The document has no readable text content.", status_code=422)
         content = content.strip()[:MAX_DOCUMENT_CHARS]
         title = str(data.get("title") or link.token)
+        paragraphs = [
+            paragraph.strip()
+            for paragraph in re.split(r"\n\s*\n|(?<=。)\s*\n", content)
+            if paragraph.strip()
+        ]
+        if not paragraphs:
+            paragraphs = [content]
         return {
             "source": {"url": link.url, "type": "doc", "title": title, "sheet_name": None},
             "rows": [
                 {
-                    "source_row": 1,
+                    "source_row": index,
                     "ip_role": "",
                     "product": "",
-                    "script": content,
+                    "script": paragraph,
                     "prompt_hint": "",
                     "assets_hint": [],
                     "generation_settings": {},
-                    "source_values": {"document_content": content},
-                    "warnings": ["document_content_requires_row_level_review"],
+                    "source_values": {"document_paragraph": paragraph},
+                    "warnings": ["missing_ip_role", "document_paragraph_requires_review"],
                 }
+                for index, paragraph in enumerate(paragraphs, start=1)
             ],
-            "column_mapping": {"script": "document_content"},
-            "warnings": ["Document content is preserved as one review item. Split it into rows before batch generation."],
+            "column_mapping": {"script": "document_paragraph"},
+            "warnings": [
+                "Document content was split by paragraphs. Review and select the actual script paragraphs before preparing a batch."
+            ],
         }
 
     def _persist(self, plan: dict[str, Any]) -> Path:
-        digest_input = json.dumps(
-            {"url": plan["source"]["url"], "source": plan["source"]},
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        digest = hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:20]
-        destination = self.state_root / f"{digest}.json"
+        extract_id = str(plan.get("extract_id") or "")
+        if not re.fullmatch(r"[0-9a-f]{24}", extract_id):
+            raise FeishuError("FEISHU_PLAN_INVALID", "The extracted plan has no valid identity.")
+        destination = self.state_root / f"{extract_id}.json"
         self.state_root.mkdir(parents=True, exist_ok=True)
         try:
             self.state_root.chmod(0o700)
@@ -394,6 +401,31 @@ class FeishuExtractor:
             pass
         temporary.replace(destination)
         return destination
+
+    def load(self, extract_id: str) -> dict[str, Any]:
+        """Load one previously extracted review plan without accepting a path."""
+        if not re.fullmatch(r"[0-9a-f]{24}", extract_id):
+            raise FeishuError(
+                "FEISHU_EXTRACT_NOT_FOUND",
+                "The Feishu extraction plan was not found.",
+                status_code=404,
+            )
+        source = self.state_root / f"{extract_id}.json"
+        try:
+            plan = json.loads(source.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError, OSError) as exc:
+            raise FeishuError(
+                "FEISHU_EXTRACT_NOT_FOUND",
+                "The Feishu extraction plan was not found or is unreadable.",
+                status_code=404,
+            ) from exc
+        if not isinstance(plan, dict) or plan.get("extract_id") != extract_id:
+            raise FeishuError(
+                "FEISHU_PLAN_INVALID",
+                "The stored Feishu extraction plan is invalid.",
+                status_code=422,
+            )
+        return plan
 
     def extract(self, request: FeishuExtractRequest) -> dict[str, Any]:
         link = parse_feishu_link(str(request.url))

@@ -148,6 +148,13 @@ _IP_ROLE = {
     "maxLength": 80,
     "description": "IP 角色名，用于本机交付副本命名，例如 李诞。",
 }
+_BRAND = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 80,
+    "description": "品牌名，用于下载后自动命名，例如 燕之坊。",
+}
+_NAMING_NUMBER = {"type": "integer", "minimum": 1, "maximum": 9999}
 _WAIT = {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECONDS, "default": DEFAULT_WAIT_SECONDS}
 _CONFIRM = {
     "type": "boolean",
@@ -168,6 +175,16 @@ BATCH_ITEM = {
 }
 BATCH_PREPARE = {
     "ip_role": _IP_ROLE,
+    "brand": _BRAND,
+    "talking_head_number": {
+        **_NAMING_NUMBER,
+        "description": "口播编号；段落序号由批次条目顺序自动生成。",
+    },
+    "generation_attempt": {
+        **_NAMING_NUMBER,
+        "default": 1,
+        "description": "该批内容的生成次数。",
+    },
     "asset": {**_ASSETS, "maxItems": 10},
     "asset_strategy": {
         "type": "string",
@@ -200,8 +217,78 @@ BATCH_SUBMIT = {
     "batch_id": {"type": "string", "pattern": r"[0-9a-f]{32}"},
     "confirm": _CONFIRM,
 }
+BATCH_STAGE = {
+    "batch_id": {"type": "string", "pattern": r"[0-9a-f]{32}"},
+    "allow_upload": {
+        "type": "boolean",
+        "description": "明确允许把本地参考素材上传到 MindSync 预览页；不会点击生成。",
+        "default": False,
+    },
+}
 BATCH_STATUS = {
     "batch_id": {"type": "string", "pattern": r"[0-9a-f]{32}"},
+}
+REFERENCE_ASSETS = {
+    "type": "object",
+    "properties": {
+        "base_image": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "face_image": {"type": ["string", "null"], "maxLength": 2000},
+        "motion_video": {"type": ["string", "null"], "maxLength": 2000},
+        "voice_audio": {"type": "string", "minLength": 1, "maxLength": 2000},
+    },
+    "required": ["base_image", "voice_audio"],
+    "additionalProperties": False,
+}
+CELEBRITY_REFERENCE = {
+    "type": "object",
+    "properties": {
+        "celebrity": _IP_ROLE,
+        "reference_mode": {
+            "type": ["string", "null"],
+            "enum": ["image", "video", "none", None],
+        },
+        "reference_assets": REFERENCE_ASSETS,
+    },
+    "required": ["celebrity"],
+    "additionalProperties": False,
+}
+SCRIPT_COMPILE = {
+    "script": {"type": "string", "minLength": 1, "maxLength": 50000},
+    "celebrity": _IP_ROLE,
+    "ip_style": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500,
+        "default": "热情自然、有交流感，语气积极，重点词清晰有力，节奏随内容自然增强",
+        "description": "可选的单次表演覆盖；默认对所有IP统一使用热情自然、有交流感的口播状态，不按IP姓名预设限制。",
+    },
+    "speech_rate": {
+        "type": "number",
+        "minimum": 1.0,
+        "maximum": 20.0,
+        "default": 6.0,
+        "description": "有效发音单位/秒；只用于时长计算。",
+    },
+    "reference_mode": {
+        "type": ["string", "null"],
+        "enum": ["image", "video", "none", None],
+        "description": "任务级人物参考模式；可覆盖 celebrity_default，最终不得为空。",
+    },
+    "reference_assets": {**REFERENCE_ASSETS, "type": ["object", "null"]},
+    "celebrity_default": {**CELEBRITY_REFERENCE, "type": ["object", "null"]},
+    "model": {"type": "string", "minLength": 1, "default": mindsync_cli.DEFAULT_MODEL},
+    "duration_seconds": {"type": ["integer", "null"], "minimum": 5, "maximum": 15},
+    "prompt_hint": {"type": "string", "maxLength": 5000, "default": ""},
+    "pronunciation_replacements": {
+        "type": "object",
+        "default": {},
+        "maxProperties": 50,
+        "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 100},
+        "description": "用户明确批准的原文写法到实际发音稿替换，例如 B10→B幺零；只改变引号内发音稿，原文仍逐字校验。",
+    },
+}
+COMPILATION_STATUS = {
+    "compilation_id": {"type": "string", "pattern": r"[0-9a-f]{24}"},
 }
 
 
@@ -459,9 +546,23 @@ TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "prepare_video_batch",
-        "把视频批量计划写入本机 Bridge 供审核；不会打开网页、上传素材或消耗额度。返回 batch_id 后必须单独调用 submit_video_batch。",
+        "把视频批量计划写入本机 Bridge；不会打开网页、上传素材或消耗额度。返回 batch_id 后先调用 stage_video_batch 生成真实面板预览。",
         BATCH_PREPARE,
         required=["ip_role", "items", "idempotency_key"],
+        annotation=_annotation(read_only=False, destructive=False, idempotent=True, open_world=False),
+    ),
+    _tool(
+        "stage_video_batch",
+        "在 Bridge 常驻浏览器中上传首段参考素材、绑定提示词并生成局部面板截图；不会点击生成或消耗生成额度。必须传 allow_upload=true。",
+        BATCH_STAGE,
+        required=["batch_id", "allow_upload"],
+        annotation=_annotation(read_only=False, destructive=False, idempotent=True),
+    ),
+    _tool(
+        "cancel_video_batch_stage",
+        "取消当前批次的待审核预览并释放单账号队列；浏览器保持常驻以便下一次快速预览，不会删除批次。",
+        BATCH_STATUS,
+        required=["batch_id"],
         annotation=_annotation(read_only=False, destructive=False, idempotent=True, open_world=False),
     ),
     _tool(
@@ -476,6 +577,23 @@ TOOLS: list[dict[str, Any]] = [
         "读取 Bridge 批次状态以及每条视频的远端任务、下载链接和失败原因；不会打开网页或创建任务。",
         BATCH_STATUS,
         required=["batch_id"],
+        annotation=_annotation(read_only=True, destructive=False, idempotent=True, open_world=False),
+    ),
+    _tool(
+        "compile_script_prompts",
+        (
+            "调用本机 Bridge 的结构化语义编译器，把原始口播脚本生成待审核的 Seedance 分段提示词。"
+            "必须为每个任务配置 image/video/none 参考模式；只写本地审核稿，不上传 MindSync 或创建生成任务。"
+        ),
+        SCRIPT_COMPILE,
+        required=["script", "celebrity"],
+        annotation=_annotation(read_only=False, destructive=False, idempotent=False),
+    ),
+    _tool(
+        "get_script_compilation",
+        "读取已保存的脚本编译审核稿；不会调用模型、上传素材或创建 MindSync 任务。",
+        COMPILATION_STATUS,
+        required=["compilation_id"],
         annotation=_annotation(read_only=True, destructive=False, idempotent=True, open_world=False),
     ),
     _tool(
@@ -830,11 +948,30 @@ def _dispatch(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "prepare_video_batch":
         body = {key: value for key, value in arguments.items() if key != "idempotency_key"}
         body["assets"] = body.pop("asset", [])
+        if body.get("brand") and body.get("talking_head_number") and "generation_attempt" not in body:
+            body["generation_attempt"] = 1
         return _bridge_request(
             "POST",
             "/v1/batches/prepare",
             body=body,
             headers={"Idempotency-Key": arguments["idempotency_key"]},
+        )
+    if name == "stage_video_batch":
+        if arguments["allow_upload"] is not True:
+            raise mindsync_cli.CliError(
+                "UPLOAD_CONFIRMATION_REQUIRED",
+                "allow_upload must be the boolean value true before staging references.",
+                mindsync_cli.EXIT_USAGE,
+            )
+        return _bridge_request(
+            "POST",
+            f"/v1/batches/{quote(arguments['batch_id'], safe='')}/stage",
+            body={"allow_upload": True},
+        )
+    if name == "cancel_video_batch_stage":
+        return _bridge_request(
+            "DELETE",
+            f"/v1/batches/{quote(arguments['batch_id'], safe='')}/stage",
         )
     if name == "submit_video_batch":
         if arguments["confirm"] is not True:
@@ -851,6 +988,13 @@ def _dispatch(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "get_video_batch":
         return _bridge_request(
             "GET", f"/v1/batches/{quote(arguments['batch_id'], safe='')}"
+        )
+    if name == "compile_script_prompts":
+        return _bridge_request("POST", "/v1/scripts/compile", body=arguments)
+    if name == "get_script_compilation":
+        return _bridge_request(
+            "GET",
+            f"/v1/scripts/compilations/{quote(arguments['compilation_id'], safe='')}",
         )
     if name == "download_latest_video":
         return _call_with_auto_login(mindsync_cli.command_download_latest, _args(arguments))
@@ -1049,8 +1193,10 @@ def _handle(message: Any) -> dict[str, Any] | None:
                     "人物资产可用 list_person_assets 只读查询，再用 download_person_asset 按 asset ID 下载到受限素材目录；"
                     "XLSX 水印图可用 match_xlsx_person_assets 与本地资产包匹配，只有 fetch_assets=true 时才访问网站下载候选；"
                     "速度测试可调用 benchmark_recent_downloads，它只下载已有历史结果，不会提交生成任务；"
-                    "批量视频必须先用 prepare_video_batch 写入本机 Bridge 审核计划，向用户展示 batch_id、素材顺序、"
-                    "每条时长和提示词摘要；用户单独确认后才可调用 submit_video_batch(confirm=true)，随后用 get_video_batch 查询。"
+                    "批量视频先用 prepare_video_batch 写入本机计划，再用 stage_video_batch(allow_upload=true) 在常驻浏览器上传素材并生成局部面板截图；"
+                    "向用户展示截图、每条时长和提示词，用户单独确认后才可调用 submit_video_batch(confirm=true)。取消审核可用 cancel_video_batch_stage。"
+                    "脚本转提示词使用 compile_script_prompts；它要求每个任务显式选择 image、video 或 none，"
+                    "只生成 review_required 审核稿，不上传素材或创建 MindSync 任务。"
                     "填写参数必须先 prepare_video/prepare_image，再由用户明确授权后才可传 confirm=true 调用生成。"
                     "不要把 confirm、allow_upload 或 force 作为字符串传入，也不要在提交状态未知时重试。"
                     "生成返回 processing 或 SUBMITTED_STATUS_UNKNOWN 后，使用对应的 status 工具查询，"
